@@ -433,7 +433,7 @@ function update(dt) {
       // Big chains are rewarded with a few extra seconds — leans into "go long".
       // Threshold at 5 (where the special flash already fires). Capped per chain.
       if (chainSize >= 8 && state === "play") {
-        const bonus = chainSize >= 12 ? 3 : 2;
+        const bonus = chainSize >= 20 ? 3 : (chainSize >= 12 ? 2 : 1);
         timeLeft += bonus;
         timeBonusAt = now; timeBonusAmt = bonus;
       }
