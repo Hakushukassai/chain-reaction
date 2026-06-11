@@ -128,7 +128,21 @@ function tone(freq, dur, opts) {
 
 function sfxAppear()    { tone(880, 0.08, { vol: 0.18 }); }
 function sfxPop()       { tone(440, 0.12, { vol: 0.8, attack: 0.003 }); }
-function sfxHop(i)      { tone(440 * Math.pow(1.15, i), 0.1, { vol: 0.55 }); }
+const HOP_CAP = 8;   // chain step where the rising pitch tops out (~1340Hz, ear-safe)
+function sfxHop(i) {
+  if (i <= HOP_CAP) {
+    // Rising pitch as the chain climbs — but never past the ear-safe ceiling.
+    tone(440 * Math.pow(1.15, i), 0.1, { vol: 0.55 });
+  } else {
+    // Past the ceiling: stop climbing, switch to a sparkly two-note "special"
+    // grain (a high note + its lower octave, slightly offset) so big chains feel
+    // rewarding without getting shrill. Pitch stays put; texture carries the joy.
+    const top = 440 * Math.pow(1.15, HOP_CAP);   // the ceiling pitch
+    tone(top, 0.09, { vol: 0.5 });
+    tone(top * 0.5, 0.12, { vol: 0.3, delay: 0.012 });   // warm octave below
+    tone(top * 1.5, 0.08, { vol: 0.22, delay: 0.024 });  // soft fifth sparkle
+  }
+}
 function sfxChord(root) {
   tone(root, 0.4, { vol: 0.4 });
   tone(root * 1.25, 0.4, { vol: 0.32 });   // major third
