@@ -49,11 +49,14 @@ const NODE_R_MID = (NODE_R_MIN + NODE_R_MAX) / 2;
 // B: reach scales with the source node's radius. Bigger looks farther, reaches farther.
 // Base reach is relative to screen size so small and large screens feel the same.
 function chainDist(src) {
-  const screenBase = Math.min(W, H) * (unlocks[0] ? 0.34 : 0.24);
-  let base = Math.min(screenBase, unlocks[0] ? 420 : CHAIN_BASE);
-  if (run) base *= run.reachMul;
+  // Reach is measured in NODE-SIZES, not screen fraction, so "how many nodes away
+  // a chain reaches" stays identical on phone and desktop. It scales WITH the
+  // nodes (uiScale) and with this node's own radius. REACH_NODES ~= how many
+  // average-node diameters a mid node reaches.
+  const REACH_NODES = unlocks[0] ? 5.6 : 4.0;
+  const base = NODE_R_MID * 2 * REACH_NODES * uiScale * (run ? run.reachMul : 1);
   if (!src) return base;
-  return base * (src.r / (NODE_R_MID * uiScale));
+  return base * (src.r / (NODE_R_MID * uiScale));  // bigger node => proportionally farther
 }
 function nodeLife() { return unlocks[2] ? NODE_LIFE * 1.4 : NODE_LIFE; }
 const LINE_T = 0.06;       // chain line draw duration per segment
