@@ -153,6 +153,7 @@ let state, nodes, particles, links, pendingSpawns;
 let score, combo, timeLeft, bestChain, chainSize, chainColor, chainRewarded;
 let unlocks, unlockFlash, ripples;
 let washColor, washAt, comboPopAt, comboPopColor;
+let timeBonusAt, timeBonusAmt;   // big-chain time reward popup
 let vitality = 1;   // 0..1 board vigor (true value, drives game over)
 let vitalityShown = 1;   // eased follower of vitality, drives the color (no jumps)
 let curTimeScale = 1;
@@ -205,6 +206,7 @@ function reset() {
   chainSize = 0; chainColor = null; chainRewarded = true;
   unlocks = [false, false, false]; unlockFlash = [0, 0, 0]; ripples = [];
   washColor = null; washAt = -10; comboPopAt = -10; comboPopColor = null;
+  timeBonusAt = -10; timeBonusAmt = 0;
   spawnTimer = 0; runStart = now; gameOverAt = 0;
   vitality = 1; vitalityShown = 1;
   run = rollRun();
@@ -428,6 +430,13 @@ function update(dt) {
       // cleared — so a big clear refills the board fast and you never sit waiting.
       // Each cleared node shaves the spawn timer; capped so it can't go negative.
       spawnTimer = Math.max(0.05, spawnTimer - 0.22 * chainSize);
+      // Big chains are rewarded with a few extra seconds — leans into "go long".
+      // Threshold at 5 (where the special flash already fires). Capped per chain.
+      if (chainSize >= 8 && state === "play") {
+        const bonus = chainSize >= 12 ? 3 : 2;
+        timeLeft += bonus;
+        timeBonusAt = now; timeBonusAmt = bonus;
+      }
       // Also hurry along any already-queued cluster spawns proportionally.
       for (const p of pendingSpawns) p.at -= Math.min(0.6, 0.12 * chainSize);
       if (chainSize >= 3) {
@@ -619,6 +628,18 @@ function draw() {
   ctx.textAlign = "center";
   ctx.fillText(tm + ":" + (tsec < 10 ? "0" : "") + tsec, 0, 0);
   ctx.restore();
+  // Big-chain time bonus: a green "+N" floats up under the timer and fades.
+  const tb = (now - timeBonusAt) / 1.0;
+  if (tb >= 0 && tb < 1) {
+    ctx.save();
+    ctx.translate(W / 2, 46 + tb * 14);
+    ctx.globalAlpha = 1 - easeOutCubic(tb);
+    ctx.fillStyle = "#4ECDC4";
+    ctx.textAlign = "center";
+    ctx.fillText("+" + timeBonusAmt, 0, 0);
+    ctx.restore();
+    ctx.globalAlpha = 1;
+  }
   ctx.fillStyle = "rgba(0,0,0,0.45)";
 
   for (let i = 0; i < 3; i++) {
