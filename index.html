@@ -172,7 +172,7 @@ function rollRun() {
   let clusterSpread = 1;  // how tightly extras pack (1 = normal)
   let reachMul = 1;       // global reach multiplier
   let spawnMul = 1;       // <1 = faster spawning (shorter interval)
-  let crowdCap = 22;      // node count that triggers the spawn breather
+  let crowdCap = 26;      // node count that triggers the spawn breather
 
   if (theme === "long") {
     // long single chains gliding across the board
@@ -181,18 +181,19 @@ function rollRun() {
     cluster = 0.45;       // a bit spread out, but not starved
     clusterSpread = 1.4;
     spawnMul = 0.62;      // spawn faster so the board always has targets
-    crowdCap = 30;        // allow more nodes since they're spread out
+    crowdCap = 34;        // allow more nodes since they're spread out
   } else if (theme === "burst") {
     // short chains popping rapidly in dense pockets
     cluster = 0.85;       // lots of clumping
     clusterSpread = 0.6;  // tight packs
     sizeBias = 1.1;       // slightly smaller, but reach still fine in a pack
+    crowdCap = 32;        // dense theme: let the pockets actually get busy
   } else if (theme === "bridge") {
     // color-crossing via white is the star
     whiteRate = 0.34;    // white is the star here — make it clearly frequent
     cluster = 0.6;
     spawnMul = 0.72;      // spawn faster so targets (and whites) come quicker
-    crowdCap = 26;
+    crowdCap = 30;
   }
   return { theme, palette, whiteRate, sizeBias, cluster, clusterSpread, reachMul, spawnMul, crowdCap };
 }
@@ -406,7 +407,7 @@ function update(dt) {
           }
         }
         const ramp = Math.min(1, (now - runStart) / 90);
-        spawnTimer = (1.3 - (1.3 - 0.45) * ramp) * run.spawnMul;
+        spawnTimer = (1.05 - (1.05 - 0.35) * ramp) * run.spawnMul;
       }
     }
     pendingSpawns = pendingSpawns.filter(p => {
@@ -423,6 +424,12 @@ function update(dt) {
       // restore, long chains revive the board.
       const gain = VIT_GAIN_BASE + VIT_GAIN_PER * Math.pow(Math.max(0, chainSize - 1), 1.35);
       vitality = Math.min(1, vitality + gain);
+      // Clearing nodes pulls the next spawns forward, scaled by how many were
+      // cleared — so a big clear refills the board fast and you never sit waiting.
+      // Each cleared node shaves the spawn timer; capped so it can't go negative.
+      spawnTimer = Math.max(0.05, spawnTimer - 0.22 * chainSize);
+      // Also hurry along any already-queued cluster spawns proportionally.
+      for (const p of pendingSpawns) p.at -= Math.min(0.6, 0.12 * chainSize);
       if (chainSize >= 3) {
         sfxChord(440 * Math.pow(1.15, chainSize - 1));
         spawnNode(chainColor);
