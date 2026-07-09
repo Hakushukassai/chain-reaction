@@ -62,12 +62,29 @@ function nodeLife() { return unlocks[2] ? NODE_LIFE * 1.4 : NODE_LIFE; }
 const LINE_T = 0.06;       // chain line draw duration per segment
 const HOP_T = 0.08;        // delay between chain hops
 const PULSE_T = 0.08;      // chained node pulse duration
-const SLOW_SCALE = 0.25, SLOW_HOLD = 0.4, SLOW_EASE = 0.3;
+const SLOW_SCALE = 0.25, SLOW_HOLD = 0.4, SLOW_EASE = 0.3;   // light slow (10-chain)
+const SLOW_SCALE_DEEP = 0.15, SLOW_HOLD_DEEP = 0.6;          // deep slow (15-chain)
 const ATTRACT = 20;        // same-color pull, px/s^2
 const REPEL = 160;         // overlap push, px/s^2 at zero gap
 const REPEL_GAP = 40;      // edge-to-edge distance where repulsion starts
 const DAMP = 1.5;          // velocity damping, 1/s
 const MAX_SPEED = 60;
+// World phase (φ): an ambient 0..1 "energy" that drifts the FEEL of a run —
+// tempo, density, spacing, node size and sound — but NEVER the colors. A slow
+// time swell gives an inevitable breathing baseline; long chains push it up;
+// idleness and broken combos let it cool. This is Vitality's idea (board state
+// shown through the play, not a number) grown to the whole world.
+const PHASE_PERIOD = 42;   // seconds of one slow breathing swell
+const PHASE_BASE   = 0.55; // how much of φ the time-swell alone can reach
+const PHASE_SMOOTH = 0.6;  // how fast displayed φ eases toward its target
+const PHASE_COOL   = 0.06; // per second the earned energy fades
+const PHASE_GAIN   = 0.06; // energy added per (chainSize-2) on a long chain
+const PHASE_BREAK  = 0.12; // energy lost when a combo breaks
+// Two inputs: TAP = quick auto-chain (greedy, same-color, short); DRAG = slow,
+// player-routed chain that can thread white bridges to cross colors and go long.
+const DRAG_MIN  = 24;      // px of movement before a press counts as a drag
+const DRAG_SLOW = 0.35;    // time scale while routing a manual (drag) chain
+const SPAWN_FIELD = 420;   // max half-size (px, *uiScale) of the central spawn field
 
 let W = 0, H = 0, uiScale = 1;
 function resize() {
@@ -126,31 +143,36 @@ function tone(freq, dur, opts) {
   o.stop(t0 + dur + 0.05);
 }
 
-function sfxAppear()    { tone(880, 0.08, { vol: 0.18 }); }
-function sfxPop()       { tone(440, 0.12, { vol: 0.8, attack: 0.003 }); }
+// The gameplay sounds are transposed by phaseTune, so the whole soundscape
+// drifts up a gentle pentatonic ladder as the world's phase (φ) rises — an
+// ambient shift in mood, never a change in what the sounds mean.
+function sfxAppear()    { tone(880 * phaseTune, 0.08, { vol: 0.18 }); }
+function sfxPop()       { tone(440 * phaseTune, 0.12, { vol: 0.8, attack: 0.003 }); }
 const HOP_CAP = 8;   // chain step where the rising pitch tops out (~1340Hz, ear-safe)
 function sfxHop(i) {
+  const base = 440 * phaseTune;
   if (i <= HOP_CAP) {
     // Rising pitch as the chain climbs — but never past the ear-safe ceiling.
-    tone(440 * Math.pow(1.15, i), 0.1, { vol: 0.55 });
+    tone(base * Math.pow(1.15, i), 0.1, { vol: 0.55 });
   } else {
     // Past the ceiling: stop climbing, switch to a sparkly two-note "special"
     // grain (a high note + its lower octave, slightly offset) so big chains feel
     // rewarding without getting shrill. Pitch stays put; texture carries the joy.
-    const top = 440 * Math.pow(1.15, HOP_CAP);   // the ceiling pitch
+    const top = base * Math.pow(1.15, HOP_CAP);   // the ceiling pitch
     tone(top, 0.09, { vol: 0.5 });
     tone(top * 0.5, 0.12, { vol: 0.3, delay: 0.012 });   // warm octave below
     tone(top * 1.5, 0.08, { vol: 0.22, delay: 0.024 });  // soft fifth sparkle
   }
 }
 function sfxChord(root) {
-  tone(root, 0.4, { vol: 0.4 });
-  tone(root * 1.25, 0.4, { vol: 0.32 });   // major third
-  tone(root * 1.5, 0.4, { vol: 0.32 });    // fifth
+  const r = root * phaseTune;
+  tone(r, 0.4, { vol: 0.4 });
+  tone(r * 1.25, 0.4, { vol: 0.32 });   // major third
+  tone(r * 1.5, 0.4, { vol: 0.32 });    // fifth
 }
 function sfxPulse() {
   for (const cents of [0, -7, 7, -13, 13]) {
-    tone(440 * Math.pow(2, cents / 1200), 0.3, { vol: 0.28 });
+    tone(440 * phaseTune * Math.pow(2, cents / 1200), 0.3, { vol: 0.28 });
   }
 }
 function sfxUnlock() {
@@ -162,55 +184,47 @@ function sfxGameOver() {
 }
 
 let now = 0;             // game-time clock (slows during time-slow)
-let realNow = 0, slowStart = -10;
+let realNow = 0, slowStart = -10, slowLevel = 0;   // slowLevel: 1=light(10), 2=deep(15)
 let state, nodes, particles, links, pendingSpawns;
 let score, combo, timeLeft, bestChain, chainSize, chainColor, chainRewarded;
 let unlocks, unlockFlash, ripples;
 let washColor, washAt, comboPopAt, comboPopColor;
 let timeBonusAt, timeBonusAmt;   // big-chain time reward popup
+let chainPopAt = -10, chainPopVal = 0, chainPopLen = 0, chainPopColor = null;  // long-chain payoff popup
+let bestScore = 0;   // persisted high score (the chase)
+try { bestScore = +localStorage.getItem("chainBest") || 0; } catch (_) {}
 let vitality = 1;   // 0..1 board vigor (true value, drives game over)
 let vitalityShown = 1;   // eased follower of vitality, drives the color (no jumps)
+let phase = 0;      // 0..1 ambient world energy (eased); what the levers read
+let phaseEnergy = 0;   // action-driven part of φ: chains add, time decays
+let phaseTune = 1;  // pitch multiplier the soundscape drifts through with φ
 let curTimeScale = 1;
 let spawnTimer, runStart, gameOverAt;
 let run = null;   // per-run randomized conditions (set in reset)
 let mx = -1, my = -1, mouseIn = false;
+let drag = null;           // active press: { head, sx, sy, started, path }
+let firing = null;         // a released drag resolving from its start end: { path, i, nextAt }
+let chainManual = false;   // current chain is player-routed (no auto-propagation)
+let chainBridges = true;   // current chain may hop through white bridges
 
 function rollRun() {
-  // Pick a THEME. Every theme keeps chaining satisfying — we only shift which
-  // kind of satisfaction is the star. Colors stay 3, white always present.
-  const theme = ["long", "burst", "bridge"][(Math.random() * 3) | 0];
+  // ONE ambient baseline (no more long/burst/bridge themes). Those themes only
+  // varied HOW MUCH you got to chain — and less chaining is just less fun, not a
+  // different fun. So we fix the board to the white-rich state where chains
+  // bridge colors and run long, and keep that generous the WHOLE run. Variety
+  // over a run comes from the world PHASE (tempo/density/spacing/size/sound) —
+  // never from the palette, and never by starving chains.
   const palette = COLORS.slice(0, 3);
-  // defaults (the "all three feel good" baseline)
-  let whiteRate = 0.12;   // bridge frequency
-  let sizeBias = 0.85;    // <1 favors big nodes, so reach stays generous
-  let cluster = 0.55;     // chance a new node spawns extra neighbors
-  let clusterSpread = 1;  // how tightly extras pack (1 = normal)
-  let reachMul = 1;       // global reach multiplier
-  let spawnMul = 1;       // <1 = faster spawning (shorter interval)
-  let crowdCap = 26;      // node count that triggers the spawn breather
-
-  if (theme === "long") {
-    // long single chains gliding across the board
-    reachMul = 1.15;
-    sizeBias = 0.7;       // bigger nodes, longer reach
-    cluster = 0.45;       // a bit spread out, but not starved
-    clusterSpread = 1.4;
-    spawnMul = 0.62;      // spawn faster so the board always has targets
-    crowdCap = 34;        // allow more nodes since they're spread out
-  } else if (theme === "burst") {
-    // short chains popping rapidly in dense pockets
-    cluster = 0.85;       // lots of clumping
-    clusterSpread = 0.6;  // tight packs
-    sizeBias = 1.1;       // slightly smaller, but reach still fine in a pack
-    crowdCap = 32;        // dense theme: let the pockets actually get busy
-  } else if (theme === "bridge") {
-    // color-crossing via white is the star
-    whiteRate = 0.34;    // white is the star here — make it clearly frequent
-    cluster = 0.6;
-    spawnMul = 0.72;      // spawn faster so targets (and whites) come quicker
-    crowdCap = 30;
-  }
-  return { theme, palette, whiteRate, sizeBias, cluster, clusterSpread, reachMul, spawnMul, crowdCap };
+  return {
+    palette,
+    whiteRate: 0.30,     // generous white = chains cross colors and stay long
+    sizeBias: 0.8,       // <1 favors big nodes, so reach stays generous
+    cluster: 0.6,        // chance a new node spawns extra neighbors
+    clusterSpread: 1.0,  // base pack tightness (phase tightens/loosens this)
+    reachMul: 1.0,       // global reach multiplier
+    spawnMul: 0.72,      // <1 = faster spawning; keep targets/whites coming
+    crowdCap: 20         // base node count that triggers the spawn breather
+  };
 }
 
 function reset() {
@@ -221,8 +235,12 @@ function reset() {
   unlocks = [false, false, false]; unlockFlash = [0, 0, 0]; ripples = [];
   washColor = null; washAt = -10; comboPopAt = -10; comboPopColor = null;
   timeBonusAt = -10; timeBonusAmt = 0;
+  chainPopAt = -10; chainPopVal = 0; chainPopLen = 0; chainPopColor = null;
   spawnTimer = 0; runStart = now; gameOverAt = 0;
   vitality = 1; vitalityShown = 1;
+  phase = 0; phaseEnergy = 0; phaseTune = 1;
+  slowStart = -10; slowLevel = 0;
+  drag = null; firing = null; chainManual = false; chainBridges = true;
   run = rollRun();
 }
 
@@ -234,24 +252,37 @@ function pickColor() {
   return pool[(Math.random() * pool.length) | 0];
 }
 
-function spawnNode(color, near, allowSpecial) {
+function spawnNode(color, near, allowSpecial, forceSpecial) {
   const margin = 80 * uiScale;
   let x = W / 2, y = H / 2;
   for (let i = 0; i < 30; i++) {
     if (near) {
       const a = Math.random() * Math.PI * 2;
-      const spread = run ? run.clusterSpread : 1;
+      // Higher φ packs clusters tighter (busy pockets); low φ lets them breathe
+      // out into spacious, gliding layouts. Spacing only — never the colors.
+      const spread = (run ? run.clusterSpread : 1) * (1 - 0.35 * phase);
       const d = (90 + Math.random() * 110) * spread * uiScale;
       x = Math.min(W - margin, Math.max(margin, near.x + Math.cos(a) * d));
       y = Math.min(H - margin, Math.max(margin, near.y + Math.sin(a) * d));
     } else {
-      x = margin + Math.random() * (W - margin * 2);
-      y = margin + Math.random() * (H - margin * 2);
+      // Center-biased spawn: nodes cluster toward the middle so chains — and the
+      // finger travel to draw them — stay compact. The field is also capped in
+      // absolute px so big (PC) screens don't force huge drags. Triangular
+      // sampling (avg of two randoms) peaks at center but still reaches out.
+      const halfW = Math.min((W - margin * 2) / 2, SPAWN_FIELD * uiScale);
+      const halfH = Math.min((H - margin * 2) / 2, SPAWN_FIELD * uiScale);
+      x = W / 2 + (Math.random() + Math.random() - 1) * halfW;
+      y = H / 2 + (Math.random() + Math.random() - 1) * halfH;
     }
     if (nodes.every(n => Math.hypot(n.x - x, n.y - y) > 110 * uiScale)) break;
   }
-  const special = !!allowSpecial && Math.random() < run.whiteRate;
-  const sizeT = Math.pow(Math.random(), run.sizeBias);
+  const special = !!forceSpecial || (!!allowSpecial && Math.random() < run.whiteRate);
+  // φ shifts the size distribution: a calm world grows big, grand nodes (which
+  // reach farther — chainDist scales with radius, so chains glide long), while a
+  // busy world makes smaller, more numerous nodes that chain in tight pockets.
+  // Either way chains connect well; only the character of the reach changes.
+  const sizeBias = run.sizeBias * (1 + 0.6 * phase);
+  const sizeT = Math.pow(Math.random(), sizeBias);
   const node = {
     x, y,
     vx: 0, vy: 0,
@@ -262,6 +293,7 @@ function spawnNode(color, near, allowSpecial) {
     state: "live",
     queuedAt: 0, pulseAt: 0,
     holdScale: 1, holdAlpha: 1,
+    held: false,
     link: null, chainHue: null
   };
   nodes.push(node);
@@ -275,7 +307,7 @@ function nodeVisual(n) {
   if (t < SPAWN_T) {
     scale = easeOutBack(t / SPAWN_T);
     alpha = Math.min(1, t / (SPAWN_T * 0.5));
-  } else if (n.state === "queued") {
+  } else if (n.state === "queued" || n.held) {
     scale = n.holdScale;
     alpha = n.holdAlpha;
   } else {
@@ -319,7 +351,10 @@ function collect(n, chained) {
   if (chained) sfxHop(chainSize - 1);
   else if (n.special) sfxPulse();
   else sfxPop();
-  if (chainSize === 3) slowStart = realNow;
+  // Slow-motion is a RARE reward, per HANDOFF: only long chains earn it.
+  // 10-chain = a light slow; 15-chain = a deeper one. Never at small chains.
+  if (chainSize === 10) { slowStart = realNow; slowLevel = 1; }
+  if (chainSize === 15) { slowStart = realNow; slowLevel = 2; }
   if (chainSize === 5) { washColor = chainColor || ringColor(now); washAt = now; }
   score += 10 * combo;
   for (let i = 0; i < 3; i++) {
@@ -329,15 +364,19 @@ function collect(n, chained) {
     }
   }
   burst(n.x, n.y, n.r, n.special ? ringColor(now) : n.color, n.special, chainSize >= 4);
+  // Manual (drag) chains are routed by the player's finger hop-by-hop, so they
+  // never auto-propagate — the player decides the next node in dragExtend().
+  if (chainManual) return;
   // The color this chain is currently following. White nodes don't set it;
   // they act as a bridge that lets the next hop pick up a new color.
   const hue = n.special ? n.chainHue : n.color;
-  // A: chain to the single NEAREST eligible node only (directional chain).
-  // Eligible = same followed color, OR either node is white (the bridge).
+  // Chain to the single NEAREST eligible node only (directional chain).
+  // Eligible = same followed color, OR a white BRIDGE. But TAP chains don't
+  // bridge (chainBridges=false), so crossing colors via white is DRAG-only.
   let best = null, bestD = Infinity;
   for (const m of nodes) {
     if (m === n || m.state !== "live") continue;
-    const bridge = n.special || m.special;
+    const bridge = (n.special || m.special) && chainBridges;
     const sameHue = hue && m.color === hue;
     if (!(bridge || sameHue)) continue;
     const d = Math.hypot(m.x - n.x, m.y - n.y);
@@ -371,26 +410,157 @@ function hitNode(x, y) {
   return null;
 }
 
+// TAP = fast greedy same-color auto-chain (no white bridging).
+function startTap(n) {
+  chainManual = false;
+  chainBridges = false;
+  n.chainHue = n.special ? null : n.color;
+  collect(n, false);
+}
+
+// Mark a node as HELD: it stays on the board (frozen in place & from expiring)
+// as part of the drawn path, until the released chain consumes it.
+function holdNode(n, hue) {
+  const v = nodeVisual(n);
+  n.holdScale = v.scale; n.holdAlpha = v.alpha;
+  n.held = true;
+  n.pulseAt = now;
+  n.chainHue = n.special ? hue : n.color;
+}
+
+// While dragging, add the node under the pointer to the path if it's a legal
+// hop from the last node (in reach, same color or through a white bridge). The
+// node is only HELD and connected by a line now; it pops later, on release.
+function dragExtend(x, y) {
+  if (!drag || !drag.started) return;
+  const path = drag.path;
+  const last = path[path.length - 1];
+  const m = hitNode(x, y);
+  if (!m || m.held || m.state !== "live" || path.includes(m)) return;
+  if (Math.hypot(m.x - last.x, m.y - last.y) > chainDist(last)) return;
+  const hue = last.special ? last.chainHue : last.color;
+  const bridge = last.special || m.special;
+  const sameHue = hue && m.color === hue;
+  if (!(bridge || sameHue)) return;
+  m.link = { x1: last.x, y1: last.y, x2: m.x, y2: m.y,
+             color: m.special ? ringColor(now) : m.color, start: now, done: 0 };
+  links.push(m.link);
+  holdNode(m, hue);
+  path.push(m);
+}
+
 canvas.addEventListener("pointerdown", e => {
   initAudio();
   if (state === "over") {
     if (now - gameOverAt > 0.6) reset();
     return;
   }
+  // A press during a resolving chain finishes it instantly and pays it out,
+  // so you can start the next trace without waiting for the pop-by-pop.
+  if (firing) flushFiring();
+  mx = e.clientX; my = e.clientY; mouseIn = true;
+  try { canvas.setPointerCapture(e.pointerId); } catch (_) {}
   const n = hitNode(e.clientX, e.clientY);
-  if (n) { n.chainHue = n.special ? null : n.color; collect(n, false); }
+  // Arm a press; tap vs drag is decided on move/up.
+  drag = n ? { head: n, sx: e.clientX, sy: e.clientY, started: false, path: null } : null;
 });
-canvas.addEventListener("pointermove", e => { mx = e.clientX; my = e.clientY; mouseIn = true; });
+canvas.addEventListener("pointermove", e => {
+  mx = e.clientX; my = e.clientY; mouseIn = true;
+  if (!drag) return;
+  if (!drag.started) {
+    if (Math.hypot(e.clientX - drag.sx, e.clientY - drag.sy) < DRAG_MIN) return;
+    drag.started = true;               // press became a drag: begin drawing a path
+    drag.path = [drag.head];
+    holdNode(drag.head, drag.head.special ? null : drag.head.color);
+  }
+  dragExtend(e.clientX, e.clientY);
+});
+canvas.addEventListener("pointerup", () => {
+  if (state === "play" && drag) {
+    if (!drag.started) {
+      startTap(drag.head);             // released without dragging = tap
+    } else if (drag.path && drag.path.length) {
+      // Release: the drawn path now resolves, popping from its START end.
+      chainManual = true; chainBridges = true;
+      firing = { path: drag.path, i: 0, nextAt: now };
+    }
+  }
+  drag = null;
+});
+canvas.addEventListener("pointercancel", () => {
+  if (drag && drag.path) for (const n of drag.path) n.held = false;
+  drag = null;
+});
 canvas.addEventListener("pointerleave", () => { mouseIn = false; });
+
+// Pay out a finished chain (score, vitality, phase, board rewards). Called both
+// when a chain settles naturally and when a new input flushes one early.
+function settleChain() {
+  chainRewarded = true;
+  // Vitality recovery grows steeply with chain length: short chains barely
+  // restore, long chains revive the board.
+  const gain = VIT_GAIN_BASE + VIT_GAIN_PER * Math.pow(Math.max(0, chainSize - 1), 1.35);
+  vitality = Math.min(1, vitality + gain);
+  // Long chains feed the world's energy (φ).
+  phaseEnergy = Math.min(1, phaseEnergy + PHASE_GAIN * Math.max(0, chainSize - 2));
+  // Clearing nodes pulls the next spawns forward — but gently, so a big clear
+  // doesn't burst the board full again right away.
+  spawnTimer = Math.max(0.2, spawnTimer - 0.10 * chainSize);
+  // Big chains are rewarded with a few extra seconds — leans into "go long".
+  if (chainSize >= 8 && state === "play") {
+    const bonus = chainSize >= 20 ? 3 : (chainSize >= 12 ? 2 : 1);
+    timeLeft += bonus;
+    timeBonusAt = now; timeBonusAmt = bonus;
+  }
+  // Also hurry along already-queued cluster spawns, gently.
+  for (const p of pendingSpawns) p.at -= Math.min(0.3, 0.06 * chainSize);
+  if (chainSize >= 3) {
+    sfxChord(440 * Math.pow(1.15, chainSize - 1));
+    spawnNode(chainColor);
+    // Payoff #1 — SCORE: a steep length bonus, shown as a big number so going
+    // long is a felt, chase-able reward. Quadratic so 12 dwarfs 4.
+    const lenBonus = chainSize * chainSize * 5;
+    score += lenBonus;
+    chainPopAt = now; chainPopVal = lenBonus; chainPopLen = chainSize;
+    chainPopColor = chainColor || ringColor(now);
+  }
+  // Payoff #2 — BOARD ADVANTAGE: a long chain births white BRIDGE nodes (fuel
+  // for the NEXT long chain), so skill snowballs.
+  if (chainSize >= 6) {
+    const whites = chainSize >= 12 ? 2 : 1;
+    for (let i = 0; i < whites; i++) spawnNode(null, null, false, true);
+  }
+}
+
+// Finish an in-progress released chain instantly and pay it out. Lets a new
+// input start immediately instead of waiting for the pop-by-pop resolution.
+function flushFiring() {
+  if (!firing) return;
+  while (firing.i < firing.path.length) {
+    const node = firing.path[firing.i];
+    if (node) { node.held = false; collect(node, firing.i > 0); }
+    firing.i++;
+  }
+  firing = null;
+  if (!chainRewarded) settleChain();
+}
+
+function endRun() {
+  state = "over";
+  gameOverAt = now;
+  sfxGameOver();
+  if (score > bestScore) {
+    bestScore = score;
+    try { localStorage.setItem("chainBest", bestScore); } catch (_) {}
+  }
+}
 
 function update(dt) {
   if (state === "play") {
     timeLeft -= dt;
     if (timeLeft <= 0) {
       timeLeft = 0;
-      state = "over";
-      gameOverAt = now;
-      sfxGameOver();
+      endRun();
     }
     // Idle drains vitality; running dry ends the run before the clock does.
     // When the board is sparse there's little to chain, so soften the drain:
@@ -399,69 +569,70 @@ function update(dt) {
     const drainScale = Math.min(1, Math.max(0, (live - 2) / 4));
     vitality = Math.max(0, vitality - VIT_DRAIN * drainScale * dt);
     if (vitality <= 0 && state === "play") {
-      state = "over";
-      gameOverAt = now;
-      sfxGameOver();
+      endRun();
     }
     // Color follows vitality smoothly so recovery/drain never snaps.
     vitalityShown += (vitality - vitalityShown) * Math.min(1, VIT_SMOOTH * dt);
+    // World phase φ: a slow time swell (inevitable breathing) plus earned energy
+    // from long chains, cooling when idle. Eased so it never snaps. It changes
+    // only how the world FEELS, not the colors and not how well chains connect.
+    const swell = 0.5 - 0.5 * Math.cos((now - runStart) / PHASE_PERIOD * Math.PI * 2);
+    phaseEnergy = Math.max(0, phaseEnergy - PHASE_COOL * dt);
+    const phaseTarget = Math.min(1, PHASE_BASE * swell + phaseEnergy);
+    phase += (phaseTarget - phase) * Math.min(1, PHASE_SMOOTH * dt);
+    // Soundscape drifts up a pentatonic ladder with φ — always consonant.
+    const TUNE_STEPS = [0, 2, 3, 5, 7];
+    phaseTune = Math.pow(2, TUNE_STEPS[Math.min(4, (phase * 5) | 0)] / 12);
+    // Start sparse and fill in over the first ~45s (so the opening isn't a wall
+    // of nodes you can't keep up with), then φ lets a busy world get denser.
+    const startRamp = Math.min(1, (now - runStart) / 45);
+    const crowd = Math.round(run.crowdCap * (0.4 + 0.6 * startRamp) + phase * 6);
     spawnTimer -= dt;
     if (spawnTimer <= 0) {
-      if (nodes.length >= run.crowdCap) {
+      if (nodes.length >= crowd) {
         spawnTimer = 0.8;   // breather when the field is crowded
       } else {
         const n = spawnNode(null, null, true);
         if (!n.special && Math.random() < run.cluster) {
-          const extra = 1 + ((Math.random() * (run.theme === "burst" ? 3 : 2)) | 0);
+          const extra = 1 + ((Math.random() * 2) | 0);
           for (let i = 0; i < extra; i++) {
             pendingSpawns.push({ at: now + 0.5 + Math.random(), color: n.color, x: n.x, y: n.y });
           }
-        } else if (n.special && run.theme === "bridge") {
+        } else if (n.special) {
           // surround a white node with colored ones so it can actually bridge
           for (let i = 0; i < 2 + ((Math.random() * 2) | 0); i++) {
             pendingSpawns.push({ at: now + 0.4 + Math.random() * 0.8, color: null, x: n.x, y: n.y });
           }
         }
         const ramp = Math.min(1, (now - runStart) / 90);
-        spawnTimer = (1.05 - (1.05 - 0.35) * ramp) * run.spawnMul;
+        // Higher φ quickens the pulse of new nodes (breathing tempo, not difficulty).
+        const phaseTempo = 1 - 0.28 * phase;
+        spawnTimer = (1.05 - (1.05 - 0.35) * ramp) * run.spawnMul * phaseTempo;
       }
     }
     pendingSpawns = pendingSpawns.filter(p => {
       if (now >= p.at) {
-        if (nodes.length < run.crowdCap + 3) spawnNode(p.color, p);
+        if (nodes.length < crowd + 3) spawnNode(p.color, p);
         return false;
       }
       return true;
     });
-    // A chain has just settled (nothing left queued) and we haven't paid it out.
-    if (chainSize >= 1 && !chainRewarded && !nodes.some(n => n.state === "queued")) {
-      chainRewarded = true;
-      // Vitality recovery grows steeply with chain length: short chains barely
-      // restore, long chains revive the board.
-      const gain = VIT_GAIN_BASE + VIT_GAIN_PER * Math.pow(Math.max(0, chainSize - 1), 1.35);
-      vitality = Math.min(1, vitality + gain);
-      // Clearing nodes pulls the next spawns forward, scaled by how many were
-      // cleared — so a big clear refills the board fast and you never sit waiting.
-      // Each cleared node shaves the spawn timer; capped so it can't go negative.
-      spawnTimer = Math.max(0.05, spawnTimer - 0.22 * chainSize);
-      // Big chains are rewarded with a few extra seconds — leans into "go long".
-      // Threshold at 5 (where the special flash already fires). Capped per chain.
-      if (chainSize >= 8 && state === "play") {
-        const bonus = chainSize >= 20 ? 3 : (chainSize >= 12 ? 2 : 1);
-        timeLeft += bonus;
-        timeBonusAt = now; timeBonusAmt = bonus;
-      }
-      // Also hurry along any already-queued cluster spawns proportionally.
-      for (const p of pendingSpawns) p.at -= Math.min(0.6, 0.12 * chainSize);
-      if (chainSize >= 3) {
-        sfxChord(440 * Math.pow(1.15, chainSize - 1));
-        spawnNode(chainColor);
-      }
+    // A released drag resolves from its start end, one node per HOP_T.
+    if (firing && now >= firing.nextAt) {
+      const node = firing.path[firing.i];
+      if (node) { node.held = false; collect(node, firing.i > 0); }
+      firing.i++;
+      firing.nextAt = now + HOP_T;
+      if (firing.i >= firing.path.length) firing = null;
+    }
+    // A chain has just settled (nothing left queued/firing) and we haven't paid it out.
+    if (chainSize >= 1 && !chainRewarded && !nodes.some(n => n.state === "queued") && !(drag && drag.started) && !firing) {
+      settleChain();
     }
   }
 
   for (const n of nodes) {
-    if (n.state !== "live") continue;
+    if (n.state !== "live" || n.held) continue;   // held path nodes stay put
     for (const m of nodes) {
       if (m === n || m.state === "dead") continue;
       const dx = m.x - n.x, dy = m.y - n.y;
@@ -497,12 +668,15 @@ function update(dt) {
   for (const n of nodes) {
     if (n.state === "queued") {
       if (now >= n.queuedAt + HOP_T) collect(n, true);
-    } else if (n.state === "live") {
+    } else if (n.state === "live" && !n.held) {   // held path nodes don't expire
       if (now - n.born - SPAWN_T >= nodeLife()) {
         n.state = "dead";
         // grace: a node in its first 20% of lifespan can't break the combo
         if (state === "play" && now - n.born >= 0.2 * (SPAWN_T + nodeLife())) {
           combo = 1;
+          // A node lost to time cools the world's energy a touch — the arc
+          // sags when you let the board wither, and swells when you chain.
+          phaseEnergy = Math.max(0, phaseEnergy - PHASE_BREAK);
           sfxLife();
         }
       }
@@ -608,15 +782,6 @@ function draw() {
   ctx.textAlign = "left";
   ctx.fillText("score " + score, 24, 22);
 
-  // DEBUG: current run theme (remove before release)
-  if (run) {
-    ctx.fillStyle = "rgba(0,0,0,0.3)";
-    ctx.font = "300 12px system-ui, -apple-system, sans-serif";
-    ctx.fillText("theme: " + run.theme, 24, 44);
-    ctx.fillStyle = "rgba(0,0,0,0.45)";
-    ctx.font = "300 15px system-ui, -apple-system, sans-serif";
-  }
-
   const cp = (now - comboPopAt) / 0.2;
   ctx.save();
   ctx.translate(W - 24, 22);
@@ -651,6 +816,24 @@ function draw() {
     ctx.fillStyle = "#4ECDC4";
     ctx.textAlign = "center";
     ctx.fillText("+" + timeBonusAmt, 0, 0);
+    ctx.restore();
+    ctx.globalAlpha = 1;
+  }
+
+  // Long-chain payoff number: a bold score that swells bigger for longer chains,
+  // then floats up and fades — the felt reward for going long.
+  const cpop = (now - chainPopAt) / 1.2;
+  if (cpop >= 0 && cpop < 1) {
+    const pop = easeOutBack(Math.min(1, cpop * 3.5));
+    const size = (30 + Math.min(70, chainPopLen * 5)) * pop;
+    ctx.save();
+    ctx.translate(W / 2, H / 2 - 30 - cpop * 30);
+    ctx.globalAlpha = 1 - easeInCubic(Math.max(0, (cpop - 0.4) / 0.6));
+    ctx.fillStyle = chainPopColor || "#FF6B6B";
+    ctx.font = "600 " + Math.round(size) + "px system-ui, -apple-system, sans-serif";
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+    ctx.fillText("+" + chainPopVal, 0, 0);
     ctx.restore();
     ctx.globalAlpha = 1;
   }
@@ -706,11 +889,14 @@ function draw() {
     ctx.fillRect(0, 0, W, H);
     ctx.textAlign = "center";
     ctx.textBaseline = "middle";
+    const newBest = score >= bestScore && score > 0;
     const items = [
-      ["game over", "300 28px system-ui, -apple-system, sans-serif", "rgba(0,0,0,0.7)", H / 2 - 34],
-      ["score " + score, "300 16px system-ui, -apple-system, sans-serif", "rgba(0,0,0,0.45)", H / 2 + 4],
-      ["longest chain: " + bestChain, "300 16px system-ui, -apple-system, sans-serif", "rgba(0,0,0,0.45)", H / 2 + 30],
-      ["click to play again", "300 13px system-ui, -apple-system, sans-serif", "rgba(0,0,0,0.3)", H / 2 + 62]
+      ["game over", "300 28px system-ui, -apple-system, sans-serif", "rgba(0,0,0,0.7)", H / 2 - 44],
+      ["score " + score, "300 16px system-ui, -apple-system, sans-serif", "rgba(0,0,0,0.45)", H / 2 - 6],
+      [(newBest ? "new best!" : "best " + bestScore), "300 16px system-ui, -apple-system, sans-serif",
+        newBest ? "#4ECDC4" : "rgba(0,0,0,0.45)", H / 2 + 18],
+      ["longest chain: " + bestChain, "300 16px system-ui, -apple-system, sans-serif", "rgba(0,0,0,0.45)", H / 2 + 42],
+      ["click to play again", "300 13px system-ui, -apple-system, sans-serif", "rgba(0,0,0,0.3)", H / 2 + 74]
     ];
     items.forEach(([txt, font, col, y], i) => {
       const a = easeOutCubic(Math.min(1, Math.max(0, (now - gameOverAt - i * 0.3) / 0.6)));
@@ -730,13 +916,17 @@ function frame(t) {
   last = t;
   realNow = t / 1000;
   const e = realNow - slowStart;
-  const sScale = unlocks[1] ? 0.15 : SLOW_SCALE;
-  const sHold = unlocks[1] ? 0.6 : SLOW_HOLD;
+  // Deep either when a 15-chain fired it, or when the slow-enhance unlock is on.
+  const deep = slowLevel >= 2 || unlocks[1];
+  const sScale = deep ? SLOW_SCALE_DEEP : SLOW_SCALE;
+  const sHold = deep ? SLOW_HOLD_DEEP : SLOW_HOLD;
   let timeScale = 1;
   if (e < sHold) timeScale = sScale;
   else if (e < sHold + SLOW_EASE) {
     timeScale = sScale + (1 - sScale) * easeOutCubic((e - sHold) / SLOW_EASE);
   }
+  // Routing a manual chain slows the world so you can read and thread it.
+  if (drag && drag.started) timeScale = Math.min(timeScale, DRAG_SLOW);
   curTimeScale = timeScale;
   const dt = rdt * timeScale;
   now += dt;
