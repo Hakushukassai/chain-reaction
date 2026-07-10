@@ -53,7 +53,9 @@ function chainDist(src) {
   // a chain reaches" stays identical on phone and desktop. It scales WITH the
   // nodes (uiScale) and with this node's own radius. REACH_NODES ~= how many
   // average-node diameters a mid node reaches.
-  const REACH_NODES = unlocks[0] ? 5.6 : 4.0;
+  // Touch trims reach a touch so each hop is a discrete choice (fewer nodes fall
+  // inside the reach ring at once), instead of a fat-finger sweep grabbing many.
+  const REACH_NODES = (unlocks[0] ? 5.6 : 4.0) * (isTouch ? 0.85 : 1);
   const base = NODE_R_MID * 2 * REACH_NODES * uiScale * (run ? run.reachMul : 1);
   if (!src) return base;
   return base * (src.r / (NODE_R_MID * uiScale));  // bigger node => proportionally farther
@@ -87,6 +89,11 @@ const DRAG_SLOW = 0.35;    // time scale while routing a manual (drag) chain
 const SPAWN_FIELD = 420;   // max half-size (px, *uiScale) of the central spawn field
 
 let W = 0, H = 0, uiScale = 1;
+// Touch devices (coarse pointer) get a "zoomed-in" profile: fewer, bigger,
+// more-spaced nodes, so a fingertip aims at ONE node and routing stays a real
+// choice. Mouse/trackpad ("fine") keeps the ORIGINAL desktop feel byte-for-byte
+// — every touch tweak is gated behind isTouch and is a no-op otherwise.
+const isTouch = typeof matchMedia === "function" && matchMedia("(pointer: coarse)").matches;
 function resize() {
   const dpr = window.devicePixelRatio || 1;
   W = innerWidth; H = innerHeight;
@@ -94,8 +101,14 @@ function resize() {
   canvas.style.width = W + "px"; canvas.style.height = H + "px";
   ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
   // Scale node sizes & spacing to the screen so small screens don't feel sparse.
-  // 1.0 on a ~900px short edge (desktop); ~0.6 on a phone. Clamped both ends.
-  uiScale = Math.max(0.55, Math.min(1, Math.min(W, H) / 900));
+  if (isTouch) {
+    // Bigger relative to the small screen: a fingertip should cover ONE node,
+    // not a cluster. Higher floor than the mouse profile.
+    uiScale = Math.max(0.8, Math.min(1.1, Math.min(W, H) / 600));
+  } else {
+    // Desktop (unchanged): 1.0 on a ~900px short edge; ~0.6 on a phone-sized window.
+    uiScale = Math.max(0.55, Math.min(1, Math.min(W, H) / 900));
+  }
 }
 addEventListener("resize", resize);
 resize();
@@ -586,7 +599,10 @@ function update(dt) {
     // Start sparse and fill in over the first ~45s (so the opening isn't a wall
     // of nodes you can't keep up with), then φ lets a busy world get denser.
     const startRamp = Math.min(1, (now - runStart) / 45);
-    const crowd = Math.round(run.crowdCap * (0.4 + 0.6 * startRamp) + phase * 6);
+    // Touch keeps the board less crowded so bigger nodes have room to breathe and
+    // routing stays deliberate. Desktop uses the original counts exactly.
+    const crowdBase = run.crowdCap * (isTouch ? 0.6 : 1);
+    const crowd = Math.round(crowdBase * (0.4 + 0.6 * startRamp) + phase * (isTouch ? 3 : 6));
     spawnTimer -= dt;
     if (spawnTimer <= 0) {
       if (nodes.length >= crowd) {
