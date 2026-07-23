@@ -178,6 +178,13 @@ function initAudio() {
     master = audio.createGain();
     master.gain.value = 0.18;
     master.connect(audio.destination);
+    // A freshly-created AudioContext can take a beat on some browsers/devices
+    // to actually start producing audible output (a known Web Audio warm-up
+    // quirk, most noticeable right after a reload) — without this, the first
+    // tap or two can be silently dropped while the pipeline spins up.
+    // Scheduling an inaudible tone immediately forces that warm-up to happen
+    // right away, before the player's first real gameplay sound is needed.
+    tone(440, 0.05, { vol: 0.0001, attack: 0.01 });
   }
   if (audio.state === "suspended") audio.resume();
 }
@@ -693,7 +700,18 @@ canvas.addEventListener("pointerup", () => {
   drag = null;
 });
 canvas.addEventListener("pointercancel", () => {
-  if (drag && drag.path) for (const n of drag.path) n.held = false;
+  // A cancel (multi-touch conflict, a browser/OS gesture stealing the
+  // pointer, etc.) abandons the drag same as before, BUT every hop already
+  // drawn a connecting line for (dragExtend() gives each newly-held node its
+  // own `.link`) needs that link marked done too — otherwise it's never
+  // collect()-ed, `.done` stays 0 forever, and the line never gets filtered
+  // out of `links[]`: a permanently stuck chain line on screen.
+  if (drag && drag.path) {
+    for (const n of drag.path) {
+      n.held = false;
+      if (n.link) n.link.done = now;
+    }
+  }
   drag = null;
 });
 canvas.addEventListener("pointerleave", () => { mouseIn = false; });
