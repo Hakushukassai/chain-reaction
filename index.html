@@ -66,18 +66,31 @@ const HOP_T = 0.08;        // delay between chain hops
 const PULSE_T = 0.08;      // chained node pulse duration
 const SLOW_SCALE = 0.25, SLOW_HOLD = 0.4, SLOW_EASE = 0.3;   // light slow (10-chain)
 const SLOW_SCALE_DEEP = 0.15, SLOW_HOLD_DEEP = 0.6;          // deep slow (15-chain)
+const FINALE_HOP_T = 0.05;  // delay between finale pops (Last Hurrah)
+const FINALE_MAX_T = 1.8;   // hard cap on finale length regardless of node count
+// Spotlight: a rare, forgiving mini-target (lightest version of a "quest").
+// Roughly every 14-22s, ONE live node gets a pulsing rainbow ring. Chain it in
+// for a felt bonus. Miss it and it just fades away like normal — no penalty,
+// same gentle spirit as Vitality. No new input, no text, reuses the existing
+// white-node ring look.
+const SPOTLIGHT_FIRST_DELAY = 15;
+const SPOTLIGHT_COOLDOWN_MIN = 14, SPOTLIGHT_COOLDOWN_RANGE = 8;
+const SPOTLIGHT_BONUS_SCORE = 150, SPOTLIGHT_BONUS_TIME = 3;
 const ATTRACT = 20;        // same-color pull, px/s^2
 const REPEL = 160;         // overlap push, px/s^2 at zero gap
 const REPEL_GAP = 40;      // edge-to-edge distance where repulsion starts
 const DAMP = 1.5;          // velocity damping, 1/s
 const MAX_SPEED = 60;
 // World phase (φ): an ambient 0..1 "energy" that drifts the FEEL of a run —
-// tempo, density, spacing, node size and sound — but NEVER the colors. A slow
-// time swell gives an inevitable breathing baseline; long chains push it up;
-// idleness and broken combos let it cool. This is Vitality's idea (board state
-// shown through the play, not a number) grown to the whole world.
-const PHASE_PERIOD = 42;   // seconds of one slow breathing swell
-const PHASE_BASE   = 0.55; // how much of φ the time-swell alone can reach
+// tempo, density, spacing, node size and sound — but NEVER the colors. The
+// baseline follows a single ONE-WAY ARC across the run (calm open -> rising
+// middle -> climax that holds, never dipping back down) instead of looping
+// forever — the same 3-act shape Mini Motorways' own postmortem describes
+// scripting into its city growth. Long chains push phaseEnergy up on top of
+// the arc; idleness and broken combos let it cool. This is Vitality's idea
+// (board state shown through the play, not a number) grown to the whole world.
+const PHASE_ARC_T  = 50;   // seconds for the baseline arc to reach its climax
+const PHASE_BASE   = 0.8;  // how much of φ the arc alone can reach
 const PHASE_SMOOTH = 0.6;  // how fast displayed φ eases toward its target
 const PHASE_COOL   = 0.06; // per second the earned energy fades
 const PHASE_GAIN   = 0.06; // energy added per (chainSize-2) on a long chain
@@ -86,6 +99,20 @@ const PHASE_BREAK  = 0.12; // energy lost when a combo breaks
 // player-routed chain that can thread white bridges to cross colors and go long.
 const DRAG_MIN  = 24;      // px of movement before a press counts as a drag
 const DRAG_SLOW = 0.35;    // time scale while routing a manual (drag) chain
+// A real strategic choice, not just a second input: routing a chain yourself
+// (crossing colors via white bridges, reading the board ahead of time) pays
+// DOUBLE the tap chain's reward. Tap stays the easy, reliable default; drag
+// becomes the deliberate, masterable way to go for a big score. Stacks with
+// Rush and Spotlight, so an expert can find an 8x moment — depth that comes
+// from combining existing systems, not from adding a new one.
+const DRAG_SCORE_MUL = 2;
+// Rush: a short, unmistakable "bonus time" — the opposite of the ambient,
+// easy-to-miss phase arc. It has a hard start and end (announced by sound),
+// doubles scoring, and speeds up spawning. Bounded and simple to balance —
+// no open-ended escalation. Fires twice per run, replacing the smaller,
+// subtler "telegraphed spike" (same trigger points, bigger payoff).
+const RUSH_DURATION = 9;
+const RUSH_SCORE_MUL = 2;
 const SPAWN_FIELD = 420;   // max half-size (px, *uiScale) of the central spawn field
 
 let W = 0, H = 0, uiScale = 1;
@@ -203,7 +230,7 @@ let score, combo, timeLeft, bestChain, chainSize, chainColor, chainRewarded;
 let unlocks, unlockFlash, ripples;
 let washColor, washAt, comboPopAt, comboPopColor;
 let timeBonusAt, timeBonusAmt;   // big-chain time reward popup
-let chainPopAt = -10, chainPopVal = 0, chainPopLen = 0, chainPopColor = null;  // long-chain payoff popup
+let chainPopAt = -10, chainPopVal = 0, chainPopLen = 0, chainPopColor = null, chainPopMul = 1;  // long-chain payoff popup
 let bestScore = 0;   // persisted high score (the chase)
 try { bestScore = +localStorage.getItem("chainBest") || 0; } catch (_) {}
 let vitality = 1;   // 0..1 board vigor (true value, drives game over)
@@ -213,6 +240,21 @@ let phaseEnergy = 0;   // action-driven part of φ: chains add, time decays
 let phaseTune = 1;  // pitch multiplier the soundscape drifts through with φ
 let curTimeScale = 1;
 let spawnTimer, runStart, gameOverAt;
+let finaleQueue = null, finaleAt = -10, finaleNextAt = 0, finaleHopIndex = 0, finaleTotal = 0;   // Last Hurrah
+const EVENT_THRESHOLDS = [0.45, 0.85];   // arc points that fire a Rush window
+let eventFiredFlags = EVENT_THRESHOLDS.map(() => false);
+let rushActivePrev = false;   // edge-detects Rush ending, to fire the closing sound once
+let chainLastX = 0, chainLastY = 0;   // where the current chain last landed (for the clear-pull)
+let spotlightNode = null, spotlightNextAt = 0;   // the current featured node, and when the next may appear
+let rushUntil = -10;   // now < rushUntil means the score-doubling Rush window is active
+// Unlocks persist across runs on this device — once you've reached a
+// milestone score, it's yours from now on, so replays feel like they're
+// building toward something instead of resetting every 90 seconds.
+let unlocksPersist = [false, false, false];
+try {
+  const saved = JSON.parse(localStorage.getItem("chainUnlocksPersist") || "[false,false,false]");
+  if (Array.isArray(saved) && saved.length === 3) unlocksPersist = saved;
+} catch (_) {}
 let run = null;   // per-run randomized conditions (set in reset)
 let mx = -1, my = -1, mouseIn = false;
 let drag = null;           // active press: { head, sx, sy, started, path }
@@ -245,15 +287,20 @@ function reset() {
   nodes = []; particles = []; links = []; pendingSpawns = [];
   score = 0; combo = 1; timeLeft = 90; bestChain = 0;
   chainSize = 0; chainColor = null; chainRewarded = true;
-  unlocks = [false, false, false]; unlockFlash = [0, 0, 0]; ripples = [];
+  unlocks = unlocksPersist.slice(); unlockFlash = [0, 0, 0]; ripples = [];
   washColor = null; washAt = -10; comboPopAt = -10; comboPopColor = null;
   timeBonusAt = -10; timeBonusAmt = 0;
-  chainPopAt = -10; chainPopVal = 0; chainPopLen = 0; chainPopColor = null;
+  chainPopAt = -10; chainPopVal = 0; chainPopLen = 0; chainPopColor = null; chainPopMul = 1;
   spawnTimer = 0; runStart = now; gameOverAt = 0;
   vitality = 1; vitalityShown = 1;
   phase = 0; phaseEnergy = 0; phaseTune = 1;
   slowStart = -10; slowLevel = 0;
   drag = null; firing = null; chainManual = false; chainBridges = true;
+  finaleQueue = null; finaleAt = -10; finaleNextAt = 0; finaleHopIndex = 0; finaleTotal = 0;
+  eventFiredFlags = EVENT_THRESHOLDS.map(() => false);
+  chainLastX = 0; chainLastY = 0;
+  rushUntil = -10; rushActivePrev = false;
+  spotlightNode = null; spotlightNextAt = now + SPOTLIGHT_FIRST_DELAY;
   run = rollRun();
 }
 
@@ -307,7 +354,8 @@ function spawnNode(color, near, allowSpecial, forceSpecial) {
     queuedAt: 0, pulseAt: 0,
     holdScale: 1, holdAlpha: 1,
     held: false,
-    link: null, chainHue: null
+    link: null, chainHue: null,
+    spotlight: false, spotlightAt: 0
   };
   nodes.push(node);
   sfxAppear();
@@ -352,8 +400,56 @@ function burst(x, y, r, color, big, up) {
   }
 }
 
+// A telegraphed spike (Vampire Survivors' "Map Events"): warn with an existing
+// ripple + rising sweep, drop a small cluster of one color to chain right
+// away, and open a hard-bounded RUSH window: double score, faster spawns,
+// for RUSH_DURATION seconds. Fires twice per run at fixed points on the
+// phase arc — unmistakable start and end, nothing ambient about it.
+function startRush() {
+  const m = 140 * uiScale;
+  const cx = Math.min(W - m, Math.max(m, W / 2 + (Math.random() * 2 - 1) * 200 * uiScale));
+  const cy = Math.min(H - m, Math.max(m, H / 2 + (Math.random() * 2 - 1) * 200 * uiScale));
+  ripples.push({ x: cx, y: cy, color: "rgba(0,0,0,0.4)", at: now });
+  rushUntil = now + RUSH_DURATION;
+  sfxRushStart();
+  const color = pickColor();
+  const count = 4 + ((Math.random() * 3) | 0);
+  for (let i = 0; i < count; i++) {
+    pendingSpawns.push({ at: now + 0.9 + i * 0.1, color, x: cx, y: cy, reward: true });
+  }
+}
+// A soft two-note chime marking a new Spotlight node, and a brighter sparkle
+// when it's successfully chained in.
+function sfxSpotlightOn() {
+  tone(1046.5 * phaseTune, 0.15, { vol: 0.22 });
+  tone(1568 * phaseTune, 0.18, { vol: 0.16, delay: 0.09 });
+}
+function sfxSpotlightHit() {
+  [1318.5, 1568, 2093].forEach((f, i) => tone(f * phaseTune, 0.2, { delay: i * 0.06, vol: 0.32 }));
+}
+// Rush: an unmistakable rising sweep in (louder, faster, wider than a normal
+// telegraph) and a quick falling cue out, so the bonus window's edges are as
+// clear to the ear as they are to the eye.
+function sfxRushStart() {
+  [660, 880, 1108, 1396].forEach((f, i) => tone(f * phaseTune, 0.22, { delay: i * 0.07, vol: 0.32 }));
+}
+function sfxRushEnd() {
+  [990, 740].forEach((f, i) => tone(f * phaseTune, 0.3, { delay: i * 0.09, vol: 0.24 }));
+}
+
 function collect(n, chained) {
   n.state = "dead";
+  chainLastX = n.x; chainLastY = n.y;   // where the chain currently is (for the clear-pull)
+  if (n.spotlight) {
+    spotlightNode = null;
+    spotlightNextAt = now + SPOTLIGHT_COOLDOWN_MIN + Math.random() * SPOTLIGHT_COOLDOWN_RANGE;
+    // Stack with drag & Rush: a routed Spotlight grab during Rush is the
+    // single biggest scoring moment in the game (150 -> up to 600).
+    score += Math.round(SPOTLIGHT_BONUS_SCORE * (chainManual ? DRAG_SCORE_MUL : 1) * (now < rushUntil ? RUSH_SCORE_MUL : 1));
+    if (state === "play") { timeLeft += SPOTLIGHT_BONUS_TIME; timeBonusAt = now; timeBonusAmt = SPOTLIGHT_BONUS_TIME; }
+    sfxSpotlightHit();
+    burst(n.x, n.y, n.r * 1.3, ringColor(now), true, true);
+  }
   if (n.link) n.link.done = now;
   if (chained) {
     combo++; chainSize++;
@@ -369,11 +465,14 @@ function collect(n, chained) {
   if (chainSize === 10) { slowStart = realNow; slowLevel = 1; }
   if (chainSize === 15) { slowStart = realNow; slowLevel = 2; }
   if (chainSize === 5) { washColor = chainColor || ringColor(now); washAt = now; }
-  score += 10 * combo;
+  const rewardMul = (chainManual ? DRAG_SCORE_MUL : 1) * (now < rushUntil ? RUSH_SCORE_MUL : 1);
+  score += Math.round(10 * combo * rewardMul);
   for (let i = 0; i < 3; i++) {
     if (!unlocks[i] && score >= UNLOCK_SCORES[i]) {
       unlocks[i] = true; unlockFlash[i] = now; sfxUnlock();
       ripples.push({ x: W / 2 + (i - 1) * 36, y: H - 30, color: COLORS[i], at: now });
+      unlocksPersist[i] = true;
+      try { localStorage.setItem("chainUnlocksPersist", JSON.stringify(unlocksPersist)); } catch (_) {}
     }
   }
   burst(n.x, n.y, n.r, n.special ? ringColor(now) : n.color, n.special, chainSize >= 4);
@@ -468,6 +567,7 @@ canvas.addEventListener("pointerdown", e => {
     if (now - gameOverAt > 0.6) reset();
     return;
   }
+  if (state !== "play") return;   // ignore input during the finale flourish
   // A press during a resolving chain finishes it instantly and pays it out,
   // so you can start the next trace without waiting for the pop-by-pop.
   if (firing) flushFiring();
@@ -516,32 +616,60 @@ function settleChain() {
   vitality = Math.min(1, vitality + gain);
   // Long chains feed the world's energy (φ).
   phaseEnergy = Math.min(1, phaseEnergy + PHASE_GAIN * Math.max(0, chainSize - 2));
-  // Clearing nodes pulls the next spawns forward — but gently, so a big clear
-  // doesn't burst the board full again right away.
-  spawnTimer = Math.max(0.2, spawnTimer - 0.10 * chainSize);
+  // Clearing EARNS calm. Like sweeping a Tetris line, a big clear should leave
+  // breathing room — not instantly flood back. The breather grows with the
+  // chain, so the more you clear, the longer the board stays open. (max() so it
+  // only ever extends the wait, never shortens normal pacing.)
+  spawnTimer = Math.max(spawnTimer, Math.min(3.5, 0.3 + 0.18 * chainSize));
   // Big chains are rewarded with a few extra seconds — leans into "go long".
   if (chainSize >= 8 && state === "play") {
     const bonus = chainSize >= 20 ? 3 : (chainSize >= 12 ? 2 : 1);
     timeLeft += bonus;
     timeBonusAt = now; timeBonusAmt = bonus;
   }
-  // Also hurry along already-queued cluster spawns, gently.
-  for (const p of pendingSpawns) p.at -= Math.min(0.3, 0.06 * chainSize);
+  // Push already-queued cluster spawns back too, so they don't rush into the
+  // space you just cleared.
+  for (const p of pendingSpawns) p.at += Math.min(2.0, 0.12 * chainSize);
   if (chainSize >= 3) {
     sfxChord(440 * Math.pow(1.15, chainSize - 1));
-    spawnNode(chainColor);
     // Payoff #1 — SCORE: a steep length bonus, shown as a big number so going
-    // long is a felt, chase-able reward. Quadratic so 12 dwarfs 4.
-    const lenBonus = chainSize * chainSize * 5;
+    // long is a felt, chase-able reward. Quadratic so 12 dwarfs 4. Manual
+    // (drag) chains and the Rush window each double it, multiplicatively.
+    const lenBonusMul = (chainManual ? DRAG_SCORE_MUL : 1) * (now < rushUntil ? RUSH_SCORE_MUL : 1);
+    const lenBonus = Math.round(chainSize * chainSize * 5 * lenBonusMul);
     score += lenBonus;
     chainPopAt = now; chainPopVal = lenBonus; chainPopLen = chainSize;
     chainPopColor = chainColor || ringColor(now);
+    chainPopMul = lenBonusMul;
   }
   // Payoff #2 — BOARD ADVANTAGE: a long chain births white BRIDGE nodes (fuel
-  // for the NEXT long chain), so skill snowballs.
+  // for the NEXT long chain), so skill snowballs. They arrive AFTER the calm —
+  // fading in as your next opportunity, not flooding the space you just cleared.
   if (chainSize >= 6) {
     const whites = chainSize >= 12 ? 2 : 1;
-    for (let i = 0; i < whites; i++) spawnNode(null, null, false, true);
+    const delay = Math.min(2.2, 0.6 + 0.1 * chainSize);
+    for (let i = 0; i < whites; i++) {
+      pendingSpawns.push({ at: now + delay + i * 0.3, color: null, free: true, special: true, reward: true });
+    }
+  }
+  // Physics sculpting (Suika-style chaos/order): a big clear gives nearby
+  // same-color nodes a gentle, distance-fading nudge toward the space it just
+  // opened, so the board's next opportunity visibly GATHERS instead of only
+  // newly spawning. A fixed radius (not scaled by each node's own size) and a
+  // falloff keep this a soft nudge, not a yank that clumps nodes together.
+  if (chainSize >= 6 && chainColor) {
+    const radius = chainDist(null) * 1.1;
+    const pull = Math.min(MAX_SPEED * 0.5, 14 + 1.5 * chainSize);
+    for (const m of nodes) {
+      if (m.state !== "live" || m.held || m.color !== chainColor) continue;
+      const dx = chainLastX - m.x, dy = chainLastY - m.y;
+      const d = Math.hypot(dx, dy) || 1;
+      if (d < radius && d > m.r + 30) {
+        const falloff = 1 - d / radius;
+        m.vx += (dx / d) * pull * falloff;
+        m.vy += (dy / d) * pull * falloff;
+      }
+    }
   }
 }
 
@@ -558,6 +686,22 @@ function flushFiring() {
   if (!chainRewarded) settleChain();
 }
 
+// Last Hurrah: when the clock runs out, don't cut straight to game over.
+// Pop whatever's left on the board in a quick cascading flourish first, so
+// every run ends on a felt climax instead of a silent stop (Bejeweled Blitz).
+function startFinale() {
+  state = "finale";
+  finaleQueue = nodes.filter(n => n.state === "live").sort(() => Math.random() - 0.5);
+  finaleHopIndex = 0;
+  finaleAt = now;
+  finaleNextAt = now;
+  // A big finale earns the same weighty slow-motion as a long chain.
+  if (finaleQueue.length >= 4) {
+    slowStart = realNow;
+    slowLevel = finaleQueue.length >= 8 ? 2 : 1;
+  }
+}
+
 function endRun() {
   state = "over";
   gameOverAt = now;
@@ -571,10 +715,7 @@ function endRun() {
 function update(dt) {
   if (state === "play") {
     timeLeft -= dt;
-    if (timeLeft <= 0) {
-      timeLeft = 0;
-      endRun();
-    }
+    if (timeLeft < 0) timeLeft = 0;
     // Idle drains vitality; running dry ends the run before the clock does.
     // When the board is sparse there's little to chain, so soften the drain:
     // <3 nodes -> almost no drain, ramps to full by ~6 nodes. Kills early unfair deaths.
@@ -589,10 +730,25 @@ function update(dt) {
     // World phase φ: a slow time swell (inevitable breathing) plus earned energy
     // from long chains, cooling when idle. Eased so it never snaps. It changes
     // only how the world FEELS, not the colors and not how well chains connect.
-    const swell = 0.5 - 0.5 * Math.cos((now - runStart) / PHASE_PERIOD * Math.PI * 2);
+    // One-way arc: smoothstep from 0->1 over PHASE_ARC_T seconds, then holds at
+    // 1 (climax) for the rest of the run — even if chains extend the clock.
+    const arcT = Math.min(1, (now - runStart) / PHASE_ARC_T);
+    const arc = arcT * arcT * (3 - 2 * arcT);   // smoothstep: slow-fast-slow
     phaseEnergy = Math.max(0, phaseEnergy - PHASE_COOL * dt);
-    const phaseTarget = Math.min(1, PHASE_BASE * swell + phaseEnergy);
+    const phaseTarget = Math.min(1, PHASE_BASE * arc + phaseEnergy);
     phase += (phaseTarget - phase) * Math.min(1, PHASE_SMOOTH * dt);
+    // Rush windows: twice per run, as the arc crosses fixed "build" and
+    // "climax" beats, open a hard-bounded bonus window (see startRush).
+    for (let i = 0; i < EVENT_THRESHOLDS.length; i++) {
+      if (!eventFiredFlags[i] && arc >= EVENT_THRESHOLDS[i]) {
+        eventFiredFlags[i] = true;
+        startRush();
+      }
+    }
+    // Edge-detect Rush ending to play a single closing cue.
+    const rushActiveNow = now < rushUntil;
+    if (rushActivePrev && !rushActiveNow) sfxRushEnd();
+    rushActivePrev = rushActiveNow;
     // Soundscape drifts up a pentatonic ladder with φ — always consonant.
     const TUNE_STEPS = [0, 2, 3, 5, 7];
     phaseTune = Math.pow(2, TUNE_STEPS[Math.min(4, (phase * 5) | 0)] / 12);
@@ -623,16 +779,34 @@ function update(dt) {
         const ramp = Math.min(1, (now - runStart) / 90);
         // Higher φ quickens the pulse of new nodes (breathing tempo, not difficulty).
         const phaseTempo = 1 - 0.28 * phase;
-        spawnTimer = (1.05 - (1.05 - 0.35) * ramp) * run.spawnMul * phaseTempo;
+        // Rush also thins the wait between spawns, so there's always fresh
+        // material to cash in at double score while the window is open.
+        const rushTempo = now < rushUntil ? 0.55 : 1;
+        spawnTimer = (1.05 - (1.05 - 0.35) * ramp) * run.spawnMul * phaseTempo * rushTempo;
       }
     }
     pendingSpawns = pendingSpawns.filter(p => {
       if (now >= p.at) {
-        if (nodes.length < crowd + 3) spawnNode(p.color, p);
+        // p.reward bypasses the crowd gate (earned bridge nodes are guaranteed);
+        // p.free spawns in open field instead of clustering around a source.
+        if (p.reward || nodes.length < crowd + 3) spawnNode(p.color, p.free ? null : p, false, p.special);
         return false;
       }
       return true;
     });
+    // Spotlight: feature one live node with a pulsing rainbow ring. Gentle —
+    // missing it costs nothing, it just fades away like any other node.
+    if (!spotlightNode && now >= spotlightNextAt) {
+      const candidates = nodes.filter(n => n.state === "live" && !n.special && !n.held &&
+        (now - n.born - SPAWN_T) < nodeLife() - 2);
+      if (candidates.length) {
+        const n = candidates[(Math.random() * candidates.length) | 0];
+        n.spotlight = true;
+        n.spotlightAt = now;
+        spotlightNode = n;
+        sfxSpotlightOn();
+      }
+    }
     // A released drag resolves from its start end, one node per HOP_T.
     if (firing && now >= firing.nextAt) {
       const node = firing.path[firing.i];
@@ -644,6 +818,36 @@ function update(dt) {
     // A chain has just settled (nothing left queued/firing) and we haven't paid it out.
     if (chainSize >= 1 && !chainRewarded && !nodes.some(n => n.state === "queued") && !(drag && drag.started) && !firing) {
       settleChain();
+    }
+    // Time's up: wait for any in-flight chain to resolve and settle first, so
+    // the last chain's payout is never lost, then start the finale.
+    if (timeLeft <= 0 && chainRewarded && !firing && !(drag && drag.started)) {
+      startFinale();
+    }
+  }
+
+  if (state === "finale") {
+    if (now - finaleAt > FINALE_MAX_T) finaleQueue = [];
+    if (finaleQueue.length && now >= finaleNextAt) {
+      const n = finaleQueue.shift();
+      if (n.state === "live") {
+        n.state = "dead";
+        const bonus = 10 + finaleHopIndex * 4;
+        score += bonus;
+        finaleTotal += bonus;
+        sfxHop(finaleHopIndex);
+        burst(n.x, n.y, n.r, n.special ? ringColor(now) : n.color, true, true);
+        finaleHopIndex++;
+      }
+      finaleNextAt = now + FINALE_HOP_T;
+    }
+    if (!finaleQueue.length) {
+      // The finale's grand total gets the same big "+N" payoff popup as a
+      // long chain — a rainbow color marks it as the run's closing flourish.
+      if (finaleTotal > 0) {
+        chainPopAt = now; chainPopVal = finaleTotal; chainPopLen = finaleHopIndex; chainPopColor = ringColor(now); chainPopMul = 1;
+      }
+      endRun();
     }
   }
 
@@ -687,6 +891,10 @@ function update(dt) {
     } else if (n.state === "live" && !n.held) {   // held path nodes don't expire
       if (now - n.born - SPAWN_T >= nodeLife()) {
         n.state = "dead";
+        if (n.spotlight) {   // missed — no penalty, just free up the next one
+          spotlightNode = null;
+          spotlightNextAt = now + SPOTLIGHT_COOLDOWN_MIN + Math.random() * SPOTLIGHT_COOLDOWN_RANGE;
+        }
         // grace: a node in its first 20% of lifespan can't break the combo
         if (state === "play" && now - n.born >= 0.2 * (SPAWN_T + nodeLife())) {
           combo = 1;
@@ -782,6 +990,14 @@ function draw() {
       ctx.fillStyle = fade > 0 ? fadeHex(n.color, fade) : n.color;
       circle(n.x, n.y, r);
     }
+    if (n.spotlight) {
+      const pr = r + (4 + 3 * (1 - Math.cos((now - n.spotlightAt) * 2.4))) * v.scale;
+      ctx.strokeStyle = ringColor(now);
+      ctx.lineWidth = Math.max(1.5, 5 * v.scale);
+      ctx.beginPath();
+      ctx.arc(n.x, n.y, pr, 0, Math.PI * 2);
+      ctx.stroke();
+    }
   }
 
   for (const p of particles) {
@@ -792,8 +1008,12 @@ function draw() {
   }
   ctx.globalAlpha = 1;
 
-  ctx.fillStyle = "rgba(0,0,0,0.45)";
-  ctx.font = "300 15px system-ui, -apple-system, sans-serif";
+  // While Rush is active, the score readout itself becomes the "you're in
+  // it" signal — colored and slightly heavier — for the whole window, not
+  // just a one-off flash. No text, no icon: the number IS the state.
+  const inRush = now < rushUntil;
+  ctx.fillStyle = inRush ? ringColor(now * 2) : "rgba(0,0,0,0.45)";
+  ctx.font = (inRush ? "500 " : "300 ") + "15px system-ui, -apple-system, sans-serif";
   ctx.textBaseline = "top";
   ctx.textAlign = "left";
   ctx.fillText("score " + score, 24, 22);
@@ -841,14 +1061,23 @@ function draw() {
   const cpop = (now - chainPopAt) / 1.2;
   if (cpop >= 0 && cpop < 1) {
     const pop = easeOutBack(Math.min(1, cpop * 3.5));
-    const size = (30 + Math.min(70, chainPopLen * 5)) * pop;
+    // A multiplied payoff (drag and/or Rush) reads as visibly bigger AND
+    // rimmed in a shifting rainbow outline — the same "special" language the
+    // finale/spotlight already use — so the boost is felt, not just counted.
+    const boosted = chainPopMul > 1;
+    const size = (30 + Math.min(70, chainPopLen * 5)) * pop * (boosted ? 1.25 : 1);
     ctx.save();
     ctx.translate(W / 2, H / 2 - 30 - cpop * 30);
     ctx.globalAlpha = 1 - easeInCubic(Math.max(0, (cpop - 0.4) / 0.6));
-    ctx.fillStyle = chainPopColor || "#FF6B6B";
     ctx.font = "600 " + Math.round(size) + "px system-ui, -apple-system, sans-serif";
     ctx.textAlign = "center";
     ctx.textBaseline = "middle";
+    if (boosted) {
+      ctx.lineWidth = Math.max(2, size * 0.05);
+      ctx.strokeStyle = ringColor(now * 2);
+      ctx.strokeText("+" + chainPopVal, 0, 0);
+    }
+    ctx.fillStyle = chainPopColor || "#FF6B6B";
     ctx.fillText("+" + chainPopVal, 0, 0);
     ctx.restore();
     ctx.globalAlpha = 1;
@@ -889,12 +1118,12 @@ function draw() {
   }
 
   for (const rp of ripples) {
-    const p = (now - rp.at) / 0.5;
-    ctx.globalAlpha = (1 - p) * 0.9;
+    const p = Math.max(0, (now - rp.at) / 0.5);
+    ctx.globalAlpha = Math.max(0, (1 - p) * 0.9);
     ctx.strokeStyle = rp.color;
     ctx.lineWidth = 2;
     ctx.beginPath();
-    ctx.arc(rp.x, rp.y, 10 + 70 * easeOutCubic(p), 0, Math.PI * 2);
+    ctx.arc(rp.x, rp.y, Math.max(0, 10 + 70 * easeOutCubic(p)), 0, Math.PI * 2);
     ctx.stroke();
   }
   ctx.globalAlpha = 1;
