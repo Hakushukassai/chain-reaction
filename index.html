@@ -22,28 +22,18 @@ const NODE_R_MIN = 24, NODE_R_MAX = 44;
 const SPAWN_T = 0.35;      // elastic scale-in duration
 const NODE_LIFE = 8.0;     // base shrink-out duration after spawn
 const CHAIN_BASE = 300;
-// Vitality: an invisible 0..1 vigor of the board. Chaining feeds it, idleness
-// drains it. It only changes how ALIVE the colors look — no number, no UI.
-// Gentle by default: forgiving so it adds tension without becoming stressful.
+// Vitality: a 0..1 vigor of the board, shown as an explicit thin gauge bar
+// (see vitalityColor() / the gauge draw in draw()) instead of dyeing the
+// whole board gray — same meaning, more legible at a glance. Chaining feeds
+// it, idleness drains it. Empty = game over.
 const VIT_DRAIN = 0.10;    // per second lost when idle
 // Recovery rewards LONG chains: a chain of length L restores roughly
 // VIT_GAIN_BASE + VIT_GAIN_PER * (L-1)^1.35  capped at 1. A 1-2 hop chain barely
-// helps; a long one revives the board. "Chain well or wither."
+// helps; a long one revives the gauge. "Chain well or wither."
 const VIT_GAIN_BASE = 0.04;
 const VIT_GAIN_PER  = 0.05;
-const VIT_SMOOTH    = 6.0;  // how fast the displayed color follows true vitality
-const VIT_KNEE      = 0.6;  // above this, colors stay fully vivid; fading only below
-const VIT_FADE  = 0.85;    // how far colors desaturate toward gray at vitality 0
-// Drain a hex color toward its OWN gray (luminance-preserving) by t. This reads as
-// "the color is dying / losing life", distinct from alpha-fade which means "expiring".
-function fadeHex(hex, t) {
-  const r = parseInt(hex.slice(1, 3), 16);
-  const g = parseInt(hex.slice(3, 5), 16);
-  const b = parseInt(hex.slice(5, 7), 16);
-  const gray = 0.299 * r + 0.587 * g + 0.114 * b;   // perceived brightness
-  const m = v => Math.round(v + (gray - v) * t);
-  return "rgb(" + m(r) + "," + m(g) + "," + m(b) + ")";
-}
+const VIT_SMOOTH    = 6.0;  // how fast the displayed gauge follows true vitality
+const VIT_KNEE      = 0.6;  // above this, the gauge reads as calm/neutral; warns only below
 const UNLOCK_SCORES = [150, 400, 800];  // wide chain, deep slow, resilience
 const NODE_R_MID = (NODE_R_MIN + NODE_R_MAX) / 2;
 // B: reach scales with the source node's radius. Bigger looks farther, reaches farther.
@@ -141,6 +131,16 @@ addEventListener("resize", resize);
 resize();
 
 const COLOR_RGB = [[255, 107, 107], [78, 205, 196], [255, 230, 109]];
+// Vitality's color: calm neutral while healthy, warming toward the palette's
+// own red as it drains below the knee — the exact same "calm -> warning"
+// language the old whole-board fade used, just applied to a small gauge
+// instead of dyeing every node and line on screen.
+function vitalityColor(v) {
+  const t = Math.min(1, Math.max(0, 1 - v / VIT_KNEE));
+  const a = [150, 150, 150], b = COLOR_RGB[0];
+  const m = i => Math.round(a[i] + (b[i] - a[i]) * t);
+  return "rgb(" + m(0) + "," + m(1) + "," + m(2) + ")";
+}
 function ringColor(t) {
   const ph = (t / 2) % 3;       // 2s per color
   const i = ph | 0, f = ph - i;
@@ -247,7 +247,7 @@ let punchAt = -10, punchX = 0, punchY = 0, punchMag = 0;   // brief "impact" cam
 let bestScore = 0;   // persisted high score (the chase)
 try { bestScore = +localStorage.getItem("chainBest") || 0; } catch (_) {}
 let vitality = 1;   // 0..1 board vigor (true value, drives game over)
-let vitalityShown = 1;   // eased follower of vitality, drives the color (no jumps)
+let vitalityShown = 1;   // eased follower of vitality, drives the gauge (no jumps)
 let phase = 0;      // 0..1 ambient world energy (eased); what the levers read
 let phaseEnergy = 0;   // action-driven part of φ: chains add, time decays
 let phaseTune = 1;  // pitch multiplier the soundscape drifts through with φ
@@ -290,8 +290,8 @@ function rollRun() {
     cluster: 0.6,        // chance a new node spawns extra neighbors
     clusterSpread: 1.0,  // base pack tightness (phase tightens/loosens this)
     reachMul: 1.0,       // global reach multiplier
-    spawnMul: 0.72,      // <1 = faster spawning; keep targets/whites coming
-    crowdCap: 20         // base node count that triggers the spawn breather
+    spawnMul: 0.48,      // <1 = faster spawning; keep targets/whites coming
+    crowdCap: 30         // base node count that triggers the spawn breather
   };
 }
 
@@ -614,6 +614,26 @@ function dragExtend(x, y) {
   links.push(m.link);
   holdNode(m, hue);
   path.push(m);
+  dragHopFeedback(m, path.length);
+}
+
+// Gentle, ONGOING feedback the instant a hop connects while still routing —
+// a small sprinkle and a soft tick, quieter and smaller than the release's
+// big boom, so routing itself feels alive step by step instead of silent
+// until the very end.
+function dragHopFeedback(m, hopIndex) {
+  const c = m.special ? ringColor(now) : m.color;
+  for (let i = 0; i < 5; i++) {
+    const a = Math.random() * Math.PI * 2;
+    const sp = 50 + Math.random() * 70;
+    particles.push({
+      x: m.x, y: m.y,
+      vx: Math.cos(a) * sp, vy: Math.sin(a) * sp - 30,
+      r: 2 + Math.random() * 2.4,
+      color: c, born: now, life: 0.22 + Math.random() * 0.14
+    });
+  }
+  tone(760 * phaseTune * Math.pow(1.05, Math.min(hopIndex, 10)), 0.05, { vol: 0.13, attack: 0.002 });
 }
 
 canvas.addEventListener("pointerdown", e => {
@@ -680,11 +700,10 @@ function settleChain() {
   vitality = Math.min(1, vitality + gain);
   // Long chains feed the world's energy (φ).
   phaseEnergy = Math.min(1, phaseEnergy + PHASE_GAIN * Math.max(0, chainSize - 2));
-  // Clearing EARNS calm. Like sweeping a Tetris line, a big clear should leave
-  // breathing room — not instantly flood back. The breather grows with the
-  // chain, so the more you clear, the longer the board stays open. (max() so it
-  // only ever extends the wait, never shortens normal pacing.)
-  spawnTimer = Math.max(spawnTimer, Math.min(3.5, 0.3 + 0.18 * chainSize));
+  // A brief, SHORT breather after a big clear — just enough that the next
+  // arrivals read as a fresh beat rather than an instant flood — but capped
+  // low so it never becomes dead waiting time (that was the bigger problem).
+  spawnTimer = Math.max(spawnTimer, Math.min(0.6, 0.1 + 0.04 * chainSize));
   // Big chains are rewarded with a few extra seconds — leans into "go long".
   if (chainSize >= 8 && state === "play") {
     const bonus = chainSize >= 20 ? 3 : (chainSize >= 12 ? 2 : 1);
@@ -804,7 +823,7 @@ function update(dt) {
     if (vitality <= 0 && state === "play") {
       endRun();
     }
-    // Color follows vitality smoothly so recovery/drain never snaps.
+    // The gauge follows vitality smoothly so recovery/drain never snaps.
     vitalityShown += (vitality - vitalityShown) * Math.min(1, VIT_SMOOTH * dt);
     // World phase φ: a slow time swell (inevitable breathing) plus earned energy
     // from long chains, cooling when idle. Eased so it never snaps. It changes
@@ -831,17 +850,18 @@ function update(dt) {
     // Soundscape drifts up a pentatonic ladder with φ — always consonant.
     const TUNE_STEPS = [0, 2, 3, 5, 7];
     phaseTune = Math.pow(2, TUNE_STEPS[Math.min(4, (phase * 5) | 0)] / 12);
-    // Start sparse and fill in over the first ~45s (so the opening isn't a wall
-    // of nodes you can't keep up with), then φ lets a busy world get denser.
-    const startRamp = Math.min(1, (now - runStart) / 45);
+    // Fill in fast (within the first ~15s) so there's always plenty on the
+    // board to chain into — waiting for nodes to arrive was the biggest
+    // source of dead time/stress, more so than any single mechanic.
+    const startRamp = Math.min(1, (now - runStart) / 15);
     // Touch keeps the board less crowded so bigger nodes have room to breathe and
     // routing stays deliberate. Desktop uses the original counts exactly.
     const crowdBase = run.crowdCap * (isTouch ? 0.6 : 1);
-    const crowd = Math.round(crowdBase * (0.4 + 0.6 * startRamp) + phase * (isTouch ? 3 : 6));
+    const crowd = Math.round(crowdBase * (0.65 + 0.35 * startRamp) + phase * (isTouch ? 4 : 8));
     spawnTimer -= dt;
     if (spawnTimer <= 0) {
       if (nodes.length >= crowd) {
-        spawnTimer = 0.8;   // breather when the field is crowded
+        spawnTimer = 0.35;   // brief re-check when the field is crowded, not a long stall
       } else {
         const n = spawnNode(null, null, true);
         if (!n.special && Math.random() < run.cluster) {
@@ -855,20 +875,20 @@ function update(dt) {
             pendingSpawns.push({ at: now + 0.4 + Math.random() * 0.8, color: null, x: n.x, y: n.y });
           }
         }
-        const ramp = Math.min(1, (now - runStart) / 90);
+        const ramp = Math.min(1, (now - runStart) / 60);
         // Higher φ quickens the pulse of new nodes (breathing tempo, not difficulty).
         const phaseTempo = 1 - 0.28 * phase;
         // Rush also thins the wait between spawns, so there's always fresh
         // material to cash in at double score while the window is open.
         const rushTempo = now < rushUntil ? 0.55 : 1;
-        spawnTimer = (1.05 - (1.05 - 0.35) * ramp) * run.spawnMul * phaseTempo * rushTempo;
+        spawnTimer = (0.7 - (0.7 - 0.22) * ramp) * run.spawnMul * phaseTempo * rushTempo;
       }
     }
     pendingSpawns = pendingSpawns.filter(p => {
       if (now >= p.at) {
         // p.reward bypasses the crowd gate (earned bridge nodes are guaranteed);
         // p.free spawns in open field instead of clustering around a source.
-        if (p.reward || nodes.length < crowd + 3) spawnNode(p.color, p.free ? null : p, false, p.special);
+        if (p.reward || nodes.length < crowd + 8) spawnNode(p.color, p.free ? null : p, false, p.special);
         return false;
       }
       return true;
@@ -1006,10 +1026,6 @@ function circle(x, y, r) {
 
 function draw() {
   const slowF = Math.min(1, Math.max(0, (1 - curTimeScale) / 0.85));
-  // How washed-out the world looks right now (0 vivid .. VIT_FADE drained).
-  // Colors hold full vibrancy until vitality drops below the knee; only then fade.
-  const drained = Math.max(0, (VIT_KNEE - vitalityShown) / VIT_KNEE);
-  const fade = drained * VIT_FADE;
   const bgC = Math.round(255 - 7 * slowF);   // #FFFFFF -> #F8F8FF during slow
   ctx.fillStyle = "rgb(" + bgC + "," + bgC + ",255)";
   ctx.fillRect(0, 0, W, H);
@@ -1053,7 +1069,7 @@ function draw() {
   for (const l of links) {
     const prog = easeOutCubic(Math.min(1, (now - l.start) / LINE_T));
     ctx.globalAlpha = l.done ? Math.max(0, 1 - (now - l.done) / 0.25) : 1;
-    ctx.strokeStyle = (fade > 0 && l.color[0] === "#") ? fadeHex(l.color, fade) : l.color;
+    ctx.strokeStyle = l.color;
     ctx.beginPath();
     ctx.moveTo(l.x1, l.y1);
     ctx.lineTo(l.x1 + (l.x2 - l.x1) * prog, l.y1 + (l.y2 - l.y1) * prog);
@@ -1079,7 +1095,7 @@ function draw() {
       ctx.arc(n.x, n.y, pr, 0, Math.PI * 2);
       ctx.stroke();
     } else {
-      ctx.fillStyle = fade > 0 ? fadeHex(n.color, fade) : n.color;
+      ctx.fillStyle = n.color;
       circle(n.x, n.y, r);
     }
     if (n.spotlight) {
@@ -1100,6 +1116,15 @@ function draw() {
   }
   ctx.globalAlpha = 1;
   ctx.restore();   // end punch transform — UI text below stays crisp/unscaled
+
+  // Vitality — an explicit, always-visible gauge instead of dyeing the whole
+  // board gray. Same meaning as before (chain well or wither, drains when
+  // idle, recovers on long chains) — just unmistakable now: a thin bar that
+  // empties is a much clearer "this is what ends the run" than a slow tint.
+  ctx.fillStyle = "rgba(0,0,0,0.07)";
+  ctx.fillRect(0, 0, W, 4);
+  ctx.fillStyle = vitalityColor(vitalityShown);
+  ctx.fillRect(0, 0, W * Math.max(0, Math.min(1, vitalityShown)), 4);
 
   // While Rush is active, the score readout itself becomes the "you're in
   // it" signal — colored and slightly heavier — for the whole window, not
