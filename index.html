@@ -153,6 +153,17 @@ function ringColor(t) {
 const easeOutBack  = t => { const c = 2.0; t -= 1; return 1 + (c + 1) * t * t * t + c * t * t; };
 const easeOutCubic = t => 1 - Math.pow(1 - t, 3);
 const easeInCubic  = t => t * t * t;
+// Distance from point (px,py) to the SEGMENT (x1,y1)-(x2,y2). Used to make
+// dragging forgiving: we test the pointer's whole recent movement against a
+// node's hit-circle, not just its latest single sample point, so a quick
+// swipe that passes through a node still connects it.
+function pointSegDist(px, py, x1, y1, x2, y2) {
+  const dx = x2 - x1, dy = y2 - y1;
+  const len2 = dx * dx + dy * dy;
+  let t = len2 > 0 ? ((px - x1) * dx + (py - y1) * dy) / len2 : 0;
+  t = Math.max(0, Math.min(1, t));
+  return Math.hypot(px - (x1 + dx * t), py - (y1 + dy * t));
+}
 
 // --- audio: procedural sine palette, lazily created on first input ---
 let audio = null, master = null;
@@ -231,6 +242,8 @@ let unlocks, unlockFlash, ripples;
 let washColor, washAt, comboPopAt, comboPopColor;
 let timeBonusAt, timeBonusAmt;   // big-chain time reward popup
 let chainPopAt = -10, chainPopVal = 0, chainPopLen = 0, chainPopColor = null, chainPopMul = 1;  // long-chain payoff popup
+let chainPopX = 0, chainPopY = 0;   // WHERE the popup erupts from — the chain's own location, not screen-center
+let punchAt = -10, punchX = 0, punchY = 0, punchMag = 0;   // brief "impact" camera punch, centered on a boom
 let bestScore = 0;   // persisted high score (the chase)
 try { bestScore = +localStorage.getItem("chainBest") || 0; } catch (_) {}
 let vitality = 1;   // 0..1 board vigor (true value, drives game over)
@@ -291,6 +304,7 @@ function reset() {
   washColor = null; washAt = -10; comboPopAt = -10; comboPopColor = null;
   timeBonusAt = -10; timeBonusAmt = 0;
   chainPopAt = -10; chainPopVal = 0; chainPopLen = 0; chainPopColor = null; chainPopMul = 1;
+  chainPopX = 0; chainPopY = 0; punchAt = -10; punchX = 0; punchY = 0; punchMag = 0;
   spawnTimer = 0; runStart = now; gameOverAt = 0;
   vitality = 1; vitalityShown = 1;
   phase = 0; phaseEnergy = 0; phaseTune = 1;
@@ -398,6 +412,31 @@ function burst(x, y, r, color, big, up) {
       life: 0.45 + Math.random() * 0.2
     });
   }
+}
+
+// A distinctly bigger, UNMISSABLE payoff — reserved for chains you routed
+// yourself (and boosted further by Rush). Same flat primitives used
+// everywhere else (particles, ripples, a brief impact "punch") — just MORE
+// and BIGGER of them, right where it happened, so the reward is seen and
+// felt in the instant, not just read as a number a beat later.
+function chainBoom(x, y, color, big, rush) {
+  const rings = (big ? 3 : 2) + (rush ? 1 : 0);
+  for (let i = 0; i < rings; i++) {
+    ripples.push({ x, y, color, at: now, rMax: 60 + i * 48, dur: 0.6 });
+  }
+  burst(x, y, big ? 46 : 34, color, true, true);
+  burst(x, y, big ? 40 : 30, color, true, true);
+  if (rush) burst(x, y, 36, color, true, true);
+  punchAt = now; punchX = x; punchY = y;
+  punchMag = (big ? 0.85 : 0.5) + (rush ? 0.3 : 0);
+  sfxBoom(rush);
+}
+function sfxBoom(rush) {
+  const root = 330 * phaseTune;
+  [root, root * 1.25, root * 1.5, root * 2].forEach((f, i) =>
+    tone(f, 0.5, { delay: i * 0.045, vol: 0.34 }));
+  if (rush) [root * 2.5, root * 3].forEach((f, i) =>
+    tone(f, 0.4, { delay: 0.2 + i * 0.05, vol: 0.26 }));
 }
 
 // A telegraphed spike (Vampire Survivors' "Map Events"): warn with an existing
@@ -543,12 +582,28 @@ function holdNode(n, hue) {
 // While dragging, add the node under the pointer to the path if it's a legal
 // hop from the last node (in reach, same color or through a white bridge). The
 // node is only HELD and connected by a line now; it pops later, on release.
+// Forgiving by design: we test the pointer's whole recent SWEEP (from where it
+// was last sampled to where it is now) against each node's hit-circle with a
+// generous pad — not just its exact current point — so a normal-speed swipe
+// that passes through a node still connects, instead of requiring
+// pixel-perfect aim at every hop (the #1 source of dragging feeling stressful).
+const DRAG_HIT_PAD = 16;
 function dragExtend(x, y) {
   if (!drag || !drag.started) return;
   const path = drag.path;
   const last = path[path.length - 1];
-  const m = hitNode(x, y);
-  if (!m || m.held || m.state !== "live" || path.includes(m)) return;
+  const px = drag.lx, py = drag.ly;
+  drag.lx = x; drag.ly = y;
+  let best = null, bestD = Infinity;
+  for (const m of nodes) {
+    if (m.held || m.state !== "live" || path.includes(m)) continue;
+    const v = nodeVisual(m);
+    if (v.scale < 0.12) continue;
+    const d = pointSegDist(m.x, m.y, px, py, x, y);
+    if (d <= m.r * v.scale + DRAG_HIT_PAD * uiScale && d < bestD) { bestD = d; best = m; }
+  }
+  if (!best) return;
+  const m = best;
   if (Math.hypot(m.x - last.x, m.y - last.y) > chainDist(last)) return;
   const hue = last.special ? last.chainHue : last.color;
   const bridge = last.special || m.special;
@@ -584,6 +639,7 @@ canvas.addEventListener("pointermove", e => {
     if (Math.hypot(e.clientX - drag.sx, e.clientY - drag.sy) < DRAG_MIN) return;
     drag.started = true;               // press became a drag: begin drawing a path
     drag.path = [drag.head];
+    drag.lx = drag.head.x; drag.ly = drag.head.y;
     holdNode(drag.head, drag.head.special ? null : drag.head.color);
   }
   dragExtend(e.clientX, e.clientY);
@@ -592,10 +648,18 @@ canvas.addEventListener("pointerup", () => {
   if (state === "play" && drag) {
     if (!drag.started) {
       startTap(drag.head);             // released without dragging = tap
-    } else if (drag.path && drag.path.length) {
+    } else if (drag.path && drag.path.length > 1) {
       // Release: the drawn path now resolves, popping from its START end.
       chainManual = true; chainBridges = true;
       firing = { path: drag.path, i: 0, nextAt: now };
+    } else if (drag.path && drag.path.length === 1) {
+      // The drag never reached a second node (a shaky hand, a missed aim, a
+      // tap with a little wobble). Don't punish the attempt with an isolated,
+      // chain-less pop that's strictly WORSE than a plain tap — just resolve
+      // it as a tap instead. Trying to route a chain should never cost more
+      // than simply tapping would have.
+      drag.path[0].held = false;
+      startTap(drag.path[0]);
     }
   }
   drag = null;
@@ -630,17 +694,32 @@ function settleChain() {
   // Push already-queued cluster spawns back too, so they don't rush into the
   // space you just cleared.
   for (const p of pendingSpawns) p.at += Math.min(2.0, 0.12 * chainSize);
+  const rushOn = now < rushUntil;
+  // The payoff popup erupts from WHERE the chain actually ended, not the
+  // screen's dead center — so the eye is already there and cause/effect read
+  // as one connected moment instead of a number appearing somewhere else.
+  chainPopX = chainLastX; chainPopY = chainLastY;
   if (chainSize >= 3) {
     sfxChord(440 * Math.pow(1.15, chainSize - 1));
     // Payoff #1 — SCORE: a steep length bonus, shown as a big number so going
     // long is a felt, chase-able reward. Quadratic so 12 dwarfs 4. Manual
     // (drag) chains and the Rush window each double it, multiplicatively.
-    const lenBonusMul = (chainManual ? DRAG_SCORE_MUL : 1) * (now < rushUntil ? RUSH_SCORE_MUL : 1);
+    const lenBonusMul = (chainManual ? DRAG_SCORE_MUL : 1) * (rushOn ? RUSH_SCORE_MUL : 1);
     const lenBonus = Math.round(chainSize * chainSize * 5 * lenBonusMul);
     score += lenBonus;
     chainPopAt = now; chainPopVal = lenBonus; chainPopLen = chainSize;
     chainPopColor = chainColor || ringColor(now);
     chainPopMul = lenBonusMul;
+  }
+  // Payoff #0 — SPECTACLE: a chain you routed yourself gets an unmistakably
+  // bigger, different celebration (extra ripples, a fuller particle burst, a
+  // felt "impact" punch, a richer chord) right where it happened — not a
+  // subtler color tweak you could miss. Rush lends the same flourish to a
+  // tap chain too, so the bonus window is felt through actual play.
+  if (chainManual && chainSize >= 2) {
+    chainBoom(chainLastX, chainLastY, chainColor || ringColor(now), chainSize >= 6, rushOn);
+  } else if (rushOn && chainSize >= 2) {
+    chainBoom(chainLastX, chainLastY, chainColor || ringColor(now), false, true);
   }
   // Payoff #2 — BOARD ADVANTAGE: a long chain births white BRIDGE nodes (fuel
   // for the NEXT long chain), so skill snowballs. They arrive AFTER the calm —
@@ -846,6 +925,7 @@ function update(dt) {
       // long chain — a rainbow color marks it as the run's closing flourish.
       if (finaleTotal > 0) {
         chainPopAt = now; chainPopVal = finaleTotal; chainPopLen = finaleHopIndex; chainPopColor = ringColor(now); chainPopMul = 1;
+        chainPopX = W / 2; chainPopY = H / 2 + 16;   // the finale has no single "location" — center it
       }
       endRun();
     }
@@ -915,7 +995,7 @@ function update(dt) {
   }
   particles = particles.filter(p => now - p.born < p.life);
   links = links.filter(l => !l.done || now - l.done < 0.25);
-  ripples = ripples.filter(rp => now - rp.at < 0.5);
+  ripples = ripples.filter(rp => now - rp.at < (rp.dur || 0.5));
 }
 
 function circle(x, y, r) {
@@ -955,6 +1035,18 @@ function draw() {
       ctx.globalAlpha = 1;
     }
   }
+
+  // A brief "impact" punch on the board itself, centered on wherever a chain
+  // boom just happened — a felt hit, not a UI flourish. Flat shapes only
+  // (no glow/gradient), just a quick outward-then-settle scale.
+  const punchT = (now - punchAt) / 0.22;
+  const punchScale = (punchT >= 0 && punchT < 1)
+    ? 1 + punchMag * 0.10 * Math.sin(punchT * Math.PI) * (1 - punchT)
+    : 1;
+  ctx.save();
+  ctx.translate(punchX, punchY);
+  ctx.scale(punchScale, punchScale);
+  ctx.translate(-punchX, -punchY);
 
   ctx.lineCap = "round";
   ctx.lineWidth = 5;
@@ -1007,6 +1099,7 @@ function draw() {
     circle(p.x, p.y, Math.max(0.5, p.r * (1 - u * 0.5)));
   }
   ctx.globalAlpha = 1;
+  ctx.restore();   // end punch transform — UI text below stays crisp/unscaled
 
   // While Rush is active, the score readout itself becomes the "you're in
   // it" signal — colored and slightly heavier — for the whole window, not
@@ -1066,8 +1159,13 @@ function draw() {
     // finale/spotlight already use — so the boost is felt, not just counted.
     const boosted = chainPopMul > 1;
     const size = (30 + Math.min(70, chainPopLen * 5)) * pop * (boosted ? 1.25 : 1);
+    // Erupt from where the chain actually ended (clamped onscreen), not a
+    // fixed screen-center — keeps the eye's attention and the reward in the
+    // same place, so cause and effect read as one connected moment.
+    const popX = Math.min(W - 160, Math.max(160, chainPopX));
+    const popY = Math.min(H - 120, Math.max(90, chainPopY - 50));
     ctx.save();
-    ctx.translate(W / 2, H / 2 - 30 - cpop * 30);
+    ctx.translate(popX, popY - cpop * 30);
     ctx.globalAlpha = 1 - easeInCubic(Math.max(0, (cpop - 0.4) / 0.6));
     ctx.font = "600 " + Math.round(size) + "px system-ui, -apple-system, sans-serif";
     ctx.textAlign = "center";
@@ -1117,16 +1215,22 @@ function draw() {
     }
   }
 
+  ctx.save();
+  ctx.translate(punchX, punchY);
+  ctx.scale(punchScale, punchScale);
+  ctx.translate(-punchX, -punchY);
   for (const rp of ripples) {
-    const p = Math.max(0, (now - rp.at) / 0.5);
+    const dur = rp.dur || 0.5;
+    const p = Math.max(0, (now - rp.at) / dur);
     ctx.globalAlpha = Math.max(0, (1 - p) * 0.9);
     ctx.strokeStyle = rp.color;
     ctx.lineWidth = 2;
     ctx.beginPath();
-    ctx.arc(rp.x, rp.y, Math.max(0, 10 + 70 * easeOutCubic(p)), 0, Math.PI * 2);
+    ctx.arc(rp.x, rp.y, Math.max(0, 10 + (rp.rMax || 70) * easeOutCubic(p)), 0, Math.PI * 2);
     ctx.stroke();
   }
   ctx.globalAlpha = 1;
+  ctx.restore();
 
   if (state === "over") {
     const veil = easeOutCubic(Math.min(1, (now - gameOverAt) / 0.6));
