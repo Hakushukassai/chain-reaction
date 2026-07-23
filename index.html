@@ -63,12 +63,19 @@ const FINALE_HOP_T = 0.05;  // delay between finale pops (Last Hurrah)
 const FINALE_MAX_T = 1.8;   // hard cap on finale length regardless of node count
 // Spotlight: a rare, forgiving mini-target (lightest version of a "quest").
 // Roughly every 14-22s, ONE live node gets a pulsing rainbow ring. Chain it in
-// for a felt bonus. Miss it and it just fades away like normal — no penalty,
-// same gentle spirit as Vitality. No new input, no text, reuses the existing
-// white-node ring look.
+// for a felt bonus. Miss it and it just moves on to another node after a
+// while — no penalty, same gentle spirit as Vitality. No new input, no text,
+// reuses the existing white-node ring look. The ring also doubles as a
+// bridge marker (see the `bridge` checks in collect()/dragExtend()): a ring
+// always means "you can cross colors through this node", whether it's white
+// or a spotlighted one.
 const SPOTLIGHT_FIRST_DELAY = 15;
 const SPOTLIGHT_COOLDOWN_MIN = 14, SPOTLIGHT_COOLDOWN_RANGE = 8;
 const SPOTLIGHT_BONUS_SCORE = 150, SPOTLIGHT_BONUS_TIME = 3;
+// Nodes no longer expire on their own (fixed-pool board), so without this the
+// Spotlight could get stuck on a node forever if the player never happens to
+// chain it, silently blocking every future Spotlight from ever appearing.
+const SPOTLIGHT_TIMEOUT = 12;
 const ATTRACT = 20;        // same-color pull, px/s^2
 const REPEL = 160;         // overlap push, px/s^2 at zero gap
 const REPEL_GAP = 40;      // edge-to-edge distance where repulsion starts
@@ -537,12 +544,13 @@ function collect(n, chained) {
   // they act as a bridge that lets the next hop pick up a new color.
   const hue = n.special ? n.chainHue : n.color;
   // Chain to the single NEAREST eligible node only (directional chain).
-  // Eligible = same followed color, OR a white BRIDGE. But TAP chains don't
-  // bridge (chainBridges=false), so crossing colors via white is DRAG-only.
+  // Eligible = same followed color, OR a BRIDGE (white, or a ringed Spotlight
+  // node — same visual cue, same rule: a ring means "can cross colors here").
+  // But TAP chains don't bridge (chainBridges=false), so crossing colors is DRAG-only.
   let best = null, bestD = Infinity;
   for (const m of nodes) {
     if (m === n || m.state !== "live") continue;
-    const bridge = (n.special || m.special) && chainBridges;
+    const bridge = (n.special || m.special || n.spotlight || m.spotlight) && chainBridges;
     const sameHue = hue && m.color === hue;
     if (!(bridge || sameHue)) continue;
     const d = Math.hypot(m.x - n.x, m.y - n.y);
@@ -559,7 +567,7 @@ function collect(n, chained) {
     m.pulseAt = now;
     m.holdScale = v.scale;
     m.holdAlpha = v.alpha;
-    const lc = m.special ? ringColor(now) : m.color;
+    const lc = (m.special || m.spotlight) ? ringColor(now) : m.color;
     m.link = { x1: n.x, y1: n.y, x2: m.x, y2: m.y, color: lc, start: now, done: 0 };
     links.push(m.link);
   }
@@ -595,8 +603,9 @@ function holdNode(n, hue) {
 }
 
 // While dragging, add the node under the pointer to the path if it's a legal
-// hop from the last node (in reach, same color or through a white bridge). The
-// node is only HELD and connected by a line now; it pops later, on release.
+// hop from the last node (in reach, same color, or through a bridge — white,
+// or a ringed Spotlight node). The node is only HELD and connected by a line
+// now; it pops later, on release.
 // Forgiving by design: we test the pointer's whole recent SWEEP (from where it
 // was last sampled to where it is now) against each node's hit-circle with a
 // generous pad — not just its exact current point — so a normal-speed swipe
@@ -621,11 +630,11 @@ function dragExtend(x, y) {
   const m = best;
   if (Math.hypot(m.x - last.x, m.y - last.y) > chainDist(last)) return;
   const hue = last.special ? last.chainHue : last.color;
-  const bridge = last.special || m.special;
+  const bridge = last.special || m.special || last.spotlight || m.spotlight;
   const sameHue = hue && m.color === hue;
   if (!(bridge || sameHue)) return;
   m.link = { x1: last.x, y1: last.y, x2: m.x, y2: m.y,
-             color: m.special ? ringColor(now) : m.color, start: now, done: 0 };
+             color: (m.special || m.spotlight) ? ringColor(now) : m.color, start: now, done: 0 };
   links.push(m.link);
   holdNode(m, hue);
   path.push(m);
@@ -932,7 +941,15 @@ function update(dt) {
       return true;
     });
     // Spotlight: feature one live node with a pulsing rainbow ring. Gentle —
-    // missing it costs nothing, it just fades away like any other node.
+    // missing it costs nothing. Since nodes don't expire on their own anymore,
+    // it has its own timeout so an ignored Spotlight moves on instead of
+    // getting stuck forever on one node (which would silently block every
+    // future Spotlight from appearing).
+    if (spotlightNode && now - spotlightNode.spotlightAt > SPOTLIGHT_TIMEOUT) {
+      spotlightNode.spotlight = false;
+      spotlightNode = null;
+      spotlightNextAt = now + SPOTLIGHT_COOLDOWN_MIN + Math.random() * SPOTLIGHT_COOLDOWN_RANGE;
+    }
     if (!spotlightNode && now >= spotlightNextAt) {
       const candidates = nodes.filter(n => n.state === "live" && !n.special && !n.held);
       if (candidates.length) {
